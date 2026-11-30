@@ -37,7 +37,10 @@ sdkconfig
 /components/.idf/
 **/components/.idf/
 # For modern ESP-IDF component manager
-managed_components/
+# 注意：本工程需要把 espressif/usb 组件纳入版本管理，避免下载域名被拦时无法复现构建。
+!managed_components/
+managed_components/*
+!managed_components/espressif__usb/
 # If ESP-IDF tools are installed/referenced locally to the project
 .espressif/
 
