@@ -1,16 +1,16 @@
 /* ============================================================================
- * 阶段 4：正式铁红（ironbow）伪彩 + 160×120 居中 1:1 实时显示
+ * 阶段 5：四按键 —— 三套调色板切换（铁红/彩虹/白热）+ 图像旋转 90°
  *
  * 本阶段目标：
- *   1. 沿用阶段 3 已验证的 USB 取流 / 帧同步 / FFC 采集链路；
- *   2. 调色板换成正式 ironbow 256 级 LUT（与官方 PC 端「铁红」一致）；
- *   3. 160×120 画面居中、1:1 不缩放；
- *   4. raw 帧每 DISPLAY_EVERY_N_FRAMES 帧刷新一次，画面持续跟随。
+ *   1. 沿用阶段 4.1 已验证的取流 / FFC / 百分位拉伸 / X 轴镜像链路；
+ *   2. 键1 铁红、键2 彩虹、键3 白热，实时切 LUT，上方文字同步变；
+ *   3. 键4 把画面顺时针旋转 90°（240×180 横屏 ↔ 180×240 竖屏），再按转回来。
  *
- * 调色板来源：PC 端 viewer.py 的 make_lut('ironbow') 6 锚点线性插值，
- * 已离线生成 256 级 RGB565 表内嵌（见 s_ironbow_lut）。
+ * 布局：
+ *   横屏 源 160×120 → 240×180 @ (0,70)，上方 70px 放模式文字
+ *   旋转 源 120×160 → 180×240 @ (30,40)，上方 40px 放模式文字
  *
- * 说明：FFC 流程保留（开机+周期），但减法校正暂不参与显示，避免阶段 3 的黑屏问题。
+ * 并发约定：按键任务只改标志位，SPI 全部由 img_stream 任务独占操作。
  * ========================================================================== */
 
 #include <inttypes.h>
@@ -85,18 +85,26 @@ static const char *TAG = "STAGE5";
 /* 显示布局（方案 B：横向拉满，保持 4:3）
  *   源图 160×120 → 放大到 240×180，x 满宽、y 居中
  *   240×180 起点 (0, 70)，上下各留 70 像素黑边
- *   上方空白区放模式文字 */
+ *   上方空白区放模式文字
+ *
+ * 旋转 90° 后：源图变 120×160（纵向 3:4），同样按 1.5 倍放大到 180×240，
+ *   起点 (30, 40)，上方留 40px 放模式文字。 */
 #define DISP_W                  240
 #define DISP_H                  180
 #define LCD_IMG_X0              ((LCD_WIDTH - DISP_W) / 2)     /* = 0 */
 #define LCD_IMG_Y0              ((LCD_HEIGHT - DISP_H) / 2)    /* = 70 */
+
+/* 旋转 90° 后的显示尺寸：源 120×160 × 1.5 = 180×240 */
+#define DISP_ROT_W              180
+#define DISP_ROT_H              240
+#define LCD_ROT_X0              ((LCD_WIDTH - DISP_ROT_W) / 2)  /* = 30 */
+#define LCD_ROT_Y0              ((LCD_HEIGHT - DISP_ROT_H) / 2) /* = 40 */
+
 #define DISPLAY_EVERY_N_FRAMES  3
 
-/* 上方空白区：y 0..69，高 70。24px 文字居中 */
-#define TOP_BAR_H               LCD_IMG_Y0                     /* 70 */
+/* 上方空白区高度：正常 70，旋转后 40。24px 文字在其中居中 */
 #define GLYPH_W                 24
 #define GLYPH_H                 24
-#define MODE_TEXT_Y             ((TOP_BAR_H - GLYPH_H) / 2)    /* = 23 */
 
 /* ---------------- 事件位 ---------------- */
 
@@ -157,6 +165,7 @@ static uint32_t s_ffc_sum[IMG_PIXELS];
 static uint16_t s_ffc_ref[IMG_PIXELS];   /* 关快门参考帧（每像素固定偏差） */
 static uint32_t s_ffc_ref_mean;          /* 参考帧均值，FFC 减法后要加回，保持量级 */
 static uint8_t s_indices[IMG_PIXELS];
+static uint8_t s_rot_indices[IMG_PIXELS];   /* 旋转 90° 后的 120×160 索引图 */
 static uint16_t s_palette[256];
 
 /* ---------------- 小工具 ---------------- */
@@ -377,6 +386,24 @@ typedef enum {
 static volatile pal_mode_t s_pal_mode = PAL_MODE_IRONBOW;
 static volatile bool s_pal_dirty;     /* 切换后置位，显示任务下一帧重算调色板 */
 
+/* 旋转状态：false = 横屏 240×180；true = 顺时针 90°，180×240。
+ * 两种布局的图像起点、尺寸、文字位置全都不同，切换时必须整屏重排，
+ * 因此单独用一个 dirty 标志让显示任务做一次全屏清理。 */
+static volatile bool s_rotated;
+static volatile bool s_rot_dirty;
+
+/* 当前布局上方空白带的高度，也就是图像起始 Y：横屏 70，旋转后 40 */
+static uint16_t stage5_top_bar_h(void)
+{
+    return s_rotated ? (uint16_t)LCD_ROT_Y0 : (uint16_t)LCD_IMG_Y0;
+}
+
+/* 24px 模式文字在这条空白带里垂直居中 */
+static uint16_t stage5_mode_text_y(void)
+{
+    return (uint16_t)((stage5_top_bar_h() - GLYPH_H) / 2u);
+}
+
 /* 当前模式对应的 LUT 指针 */
 static const uint16_t *stage5_lut_for(pal_mode_t mode)
 {
@@ -407,50 +434,62 @@ static void stage5_mode_glyph_idx(pal_mode_t mode, int *g0, int *g1)
     }
 }
 
-/* 在上方空白区居中画出模式名（两个字） */
+/* 在上方空白区居中画出模式名（两个字）。
+ * 空白带高度随旋转状态变化（横屏 70 / 旋转后 40），这里按当前布局计算。 */
 static void stage5_draw_mode_text(pal_mode_t mode)
 {
     int g0 = 0, g1 = 1;
     uint16_t text_w = GLYPH_W * 2;
     uint16_t x0 = (uint16_t)((LCD_WIDTH - text_w) / 2);
+    uint16_t bar_h = stage5_top_bar_h();
+    uint16_t text_y = stage5_mode_text_y();
 
     stage5_mode_glyph_idx(mode, &g0, &g1);
 
-    /* 先铺一条黑底，清掉上一次的文字残影 */
-    ili9341_fill_rect(0, 0, LCD_WIDTH, TOP_BAR_H, 0x0000);
+    /* 先铺一条黑底，清掉上一次的文字残影（也顺手盖住旧布局的图像上沿） */
+    ili9341_fill_rect(0, 0, LCD_WIDTH, bar_h, 0x0000);
 
     /* 白字黑底 */
-    LCD_DrawBitmap1bpp(x0, MODE_TEXT_Y, GLYPH_W, GLYPH_H,
+    LCD_DrawBitmap1bpp(x0, text_y, GLYPH_W, GLYPH_H,
                        s_mode_glyphs[g0], 0xFFFF, 0x0000);
-    LCD_DrawBitmap1bpp((uint16_t)(x0 + GLYPH_W), MODE_TEXT_Y, GLYPH_W, GLYPH_H,
+    LCD_DrawBitmap1bpp((uint16_t)(x0 + GLYPH_W), text_y, GLYPH_W, GLYPH_H,
                        s_mode_glyphs[g1], 0xFFFF, 0x0000);
 }
 
-/* ---------------- 三按键切换调色板 ---------------- */
+/* ---------------- 四按键：三套调色板 + 旋转 90° ---------------- */
 
 /* 引脚选择说明（见 docs 阶段0 第 4.3 节）：
  *   GPIO2  —— J2 针 7，原预留位，非 strapping、非 UART/Flash/LED
  *   GPIO47 —— J2 针 13，纯 I/O
  *   GPIO48 —— J2 针 14，纯 I/O，与 47 相邻便于接线
+ *   GPIO49 —— J2 针 11，纯 I/O，与 2/47/48 同排，接线不跨排
  * 接法：GPIO ——按键—— GND，GPIO 内部上拉，按下读到低电平。
  * 这样不需要外部电阻，最省事。 */
 #define KEY_GPIO_IRONBOW        2
 #define KEY_GPIO_RAINBOW        47
 #define KEY_GPIO_WHITEHOT       48
-#define KEY_COUNT               3
+#define KEY_GPIO_ROTATE         49
+#define KEY_COUNT               4
 #define KEY_POLL_MS             20      /* 轮询周期 */
 #define KEY_DEBOUNCE_CNT        3       /* 连续 3 次稳定 = 60ms 消抖 */
 
+typedef enum {
+    KEY_ACT_PALETTE = 0,   /* 切调色板，用 mode 字段 */
+    KEY_ACT_ROTATE,        /* 切换 0° / 90°，忽略 mode 字段 */
+} key_action_t;
+
 typedef struct {
-    int        gpio;
-    pal_mode_t mode;
-    const char *name;
+    int          gpio;
+    key_action_t action;
+    pal_mode_t   mode;
+    const char  *name;
 } key_map_t;
 
 static const key_map_t s_keys[KEY_COUNT] = {
-    { KEY_GPIO_IRONBOW,  PAL_MODE_IRONBOW,  "铁红" },
-    { KEY_GPIO_RAINBOW,  PAL_MODE_RAINBOW,  "彩虹" },
-    { KEY_GPIO_WHITEHOT, PAL_MODE_WHITEHOT, "白热" },
+    { KEY_GPIO_IRONBOW,  KEY_ACT_PALETTE, PAL_MODE_IRONBOW,  "铁红" },
+    { KEY_GPIO_RAINBOW,  KEY_ACT_PALETTE, PAL_MODE_RAINBOW,  "彩虹" },
+    { KEY_GPIO_WHITEHOT, KEY_ACT_PALETTE, PAL_MODE_WHITEHOT, "白热" },
+    { KEY_GPIO_ROTATE,   KEY_ACT_ROTATE,  PAL_MODE_IRONBOW,  "旋转90°" },
 };
 
 static void stage5_keys_init(void)
@@ -459,15 +498,17 @@ static void stage5_keys_init(void)
     memset(&io, 0, sizeof(io));
     io.pin_bit_mask = (1ULL << KEY_GPIO_IRONBOW) |
                       (1ULL << KEY_GPIO_RAINBOW) |
-                      (1ULL << KEY_GPIO_WHITEHOT);
+                      (1ULL << KEY_GPIO_WHITEHOT) |
+                      (1ULL << KEY_GPIO_ROTATE);
     io.mode = GPIO_MODE_INPUT;
     io.pull_up_en = GPIO_PULLUP_ENABLE;
     io.pull_down_en = GPIO_PULLDOWN_DISABLE;
     io.intr_type = GPIO_INTR_DISABLE;
     gpio_config(&io);
 
-    ESP_LOGI(TAG, "按键已初始化: 铁红=GPIO%d 彩虹=GPIO%d 白热=GPIO%d",
-             KEY_GPIO_IRONBOW, KEY_GPIO_RAINBOW, KEY_GPIO_WHITEHOT);
+    ESP_LOGI(TAG, "按键已初始化: 铁红=GPIO%d 彩虹=GPIO%d 白热=GPIO%d 旋转=GPIO%d",
+             KEY_GPIO_IRONBOW, KEY_GPIO_RAINBOW,
+             KEY_GPIO_WHITEHOT, KEY_GPIO_ROTATE);
 }
 
 /* 按键任务：只改状态标志，不碰 SPI。
@@ -498,7 +539,12 @@ static void stage5_key_task(void *arg)
             } else if (lv != stable[i]) {
                 stable[i] = lv;
                 if (lv == 0) {              /* 按下 = 低电平 */
-                    if (s_pal_mode != s_keys[i].mode) {
+                    if (s_keys[i].action == KEY_ACT_ROTATE) {
+                        s_rotated = !s_rotated;   /* 再按一次转回来 */
+                        s_rot_dirty = true;
+                        ESP_LOGI(TAG, "按键按下 -> 图像旋转: %s",
+                                 s_rotated ? "顺时针 90°" : "恢复横屏");
+                    } else if (s_pal_mode != s_keys[i].mode) {
                         s_pal_mode = s_keys[i].mode;
                         s_pal_dirty = true;
                         ESP_LOGI(TAG, "按键按下 -> 切换调色板: %s", s_keys[i].name);
@@ -663,16 +709,24 @@ static uint16_t s_hist[HIST_BUCKETS];
 static void stage5_display_frame(const uint16_t *pixels)
 {
     uint32_t lo_count = (IMG_PIXELS * 1U) / 100U;     /* 1% 分位 */
+    uint32_t hi_count = (IMG_PIXELS * 99U) / 100U;    /* 99% 分位 */
+    uint32_t acc, lo_bin, hi_bin, lo, hi, span;
 
-    /* 按键切换了调色板：在本任务内统一重算 LUT 并重画模式文字。
-     * 放在这里而不是按键任务里，是因为本任务独占 SPI，不会和图像刷屏打架。 */
-    if (s_pal_dirty) {
+    /* 按键改了显示状态：在本任务内统一处理。
+     * 放在这里而不是按键任务里，是因为本任务独占 SPI，不会和图像刷屏打架。
+     *  - 旋转切换：两种布局的图像区互不覆盖，必须整屏清一次；
+     *  - 调色板切换：只需重建 LUT + 重画上方文字条。 */
+    if (s_rot_dirty) {
+        s_rot_dirty = false;
+        s_pal_dirty = false;               /* 整屏重画已包含调色板重建 */
+        stage5_init_palette();
+        ili9341_fill_screen(0x0000);
+        stage5_draw_mode_text(s_pal_mode);
+    } else if (s_pal_dirty) {
         s_pal_dirty = false;
         stage5_init_palette();
         stage5_draw_mode_text(s_pal_mode);
     }
-    uint32_t hi_count = (IMG_PIXELS * 99U) / 100U;    /* 99% 分位 */
-    uint32_t acc, lo_bin, hi_bin, lo, hi, span;
 
     /* 1. 建直方图 */
     memset(s_hist, 0, sizeof(s_hist));
@@ -722,11 +776,27 @@ static void stage5_display_frame(const uint16_t *pixels)
         }
     }
 
-    /* 5. 缩放到 240x180 上屏（方案 B：横向拉满，保持 4:3，不拉伸变形） */
-    LCD_ShowImage256Fit(LCD_IMG_X0, LCD_IMG_Y0,
-                        IMG_W, IMG_H,          /* 源 160x120 */
-                        DISP_W, DISP_H,        /* 目标 240x180 */
-                        s_palette, s_indices);
+    if (s_rotated) {
+        /* 旋转 90°：把已镜像的 160×120 索引图顺时针转成 120×160。
+         *   (x, y) -> (IMG_H-1-y, x)，目标宽 = IMG_H = 120。
+         * 放大倍数同样是 1.5：120×160 → 180×240，居中于 (30, 40)。 */
+        for (int y = 0; y < IMG_H; y++) {
+            const uint8_t *src = s_indices + (uint32_t)y * IMG_W;
+            for (int x = 0; x < IMG_W; x++) {
+                s_rot_indices[(uint32_t)x * IMG_H + (IMG_H - 1 - y)] = src[x];
+            }
+        }
+        LCD_ShowImage256Fit(LCD_ROT_X0, LCD_ROT_Y0,
+                            IMG_H, IMG_W,          /* 源 120x160 */
+                            DISP_ROT_W, DISP_ROT_H, /* 目标 180x240 */
+                            s_palette, s_rot_indices);
+    } else {
+        /* 横屏：源 160×120 → 240×180（方案 B，横向拉满，保持 4:3） */
+        LCD_ShowImage256Fit(LCD_IMG_X0, LCD_IMG_Y0,
+                            IMG_W, IMG_H,          /* 源 160x120 */
+                            DISP_W, DISP_H,        /* 目标 240x180 */
+                            s_palette, s_indices);
+    }
 }
 
 static void stage5_on_frame(stage5_ctx_t *ctx)
@@ -1102,13 +1172,16 @@ static void stage5_probe_device(stage5_ctx_t *ctx, uint8_t dev_addr)
     ESP_LOGI(TAG, "摄像头参数: W=%" PRIu32 " H=%" PRIu32 " fps=%" PRIu32,
              width, height, fps);
 
-    /* 初始化屏幕，先清成黑色，后面只在 160×120 区域刷新 */
+    /* 初始化屏幕，先清成黑色，后面只在图像区刷新 */
     ili9341_init();
     ili9341_fill_screen(0x0000);
-    /* 在上方空白区画出当前模式名（阶段 5 固定「铁红」） */
+    /* 在上方空白区画出当前模式名（默认「铁红」） */
+    s_rotated = false;
+    s_rot_dirty = false;
     stage5_draw_mode_text(s_pal_mode);
-    ESP_LOGI(TAG, "ILI9341 已清屏并显示模式名，图像区 %dx%d @ (%d,%d)",
-             DISP_W, DISP_H, LCD_IMG_X0, LCD_IMG_Y0);
+    ESP_LOGI(TAG, "ILI9341 已清屏并显示模式名，图像区 %dx%d @ (%d,%d)，旋转后 %dx%d @ (%d,%d)",
+             DISP_W, DISP_H, LCD_IMG_X0, LCD_IMG_Y0,
+             DISP_ROT_W, DISP_ROT_H, LCD_ROT_X0, LCD_ROT_Y0);
 
     /* 必须先启动 EP 0x81 排空任务，再发 StartTransferImg */
     ctx->stream_stop = false;
