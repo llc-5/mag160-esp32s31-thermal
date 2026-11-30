@@ -226,6 +226,8 @@ static esp_err_t stage2_submit_and_wait(stage2_ctx_t *ctx, usb_transfer_t *trans
     transfer->context = &result;
     transfer->callback = stage2_transfer_cb;
 
+    ESP_LOGI(TAG, "submit transfer EP=0x%02X num_bytes=%d",
+             transfer->bEndpointAddress, transfer->num_bytes);
     err = usb_host_transfer_submit(transfer);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "提交 transfer 失败: %s", esp_err_to_name(err));
@@ -473,11 +475,14 @@ static void stage2_probe_device(stage2_ctx_t *ctx, uint8_t dev_addr)
     ESP_LOGI(TAG, "配置描述符: interfaces=%u, total=%u bytes",
              config_desc->bNumInterfaces, config_desc->wTotalLength);
 
+    ESP_LOGI(TAG, "检查 bulk 端点 0x%02X / 0x%02X ...", EP_CMD_OUT, EP_CMD_IN);
     if (!stage2_endpoints_exist(config_desc)) {
         stage2_close_device(ctx, &dev_hdl, false);
         return;
     }
+    ESP_LOGI(TAG, "bulk 端点检查通过");
 
+    ESP_LOGI(TAG, "claim interface %u ...", MAG160_INTERFACE_NUM);
     err = usb_host_interface_claim(ctx->client_hdl, dev_hdl,
                                    MAG160_INTERFACE_NUM, MAG160_ALT_SETTING);
     if (err != ESP_OK) {
@@ -486,10 +491,12 @@ static void stage2_probe_device(stage2_ctx_t *ctx, uint8_t dev_addr)
         stage2_close_device(ctx, &dev_hdl, false);
         return;
     }
+    ESP_LOGI(TAG, "claim interface %u 完成", MAG160_INTERFACE_NUM);
     claimed = true;
     ctx->dev_hdl = dev_hdl;
 
     /* 和 PC 端 magcam.py.open() 一样：先发 StopTransferImg + 读 ACK。 */
+    ESP_LOGI(TAG, "发送 StopTransferImg + 读 ACK ...");
     memset(resp, 0, sizeof(resp));
     resp_len = 0;
     err = stage2_cmd(ctx, CMD_STOP_XFER, 0, true, resp, sizeof(resp), &resp_len);
@@ -503,6 +510,7 @@ static void stage2_probe_device(stage2_ctx_t *ctx, uint8_t dev_addr)
     }
 
     /* GetParameter1 最多重试 6 次，和 PC 端一致。 */
+    ESP_LOGI(TAG, "开始 GetParameter1 ...");
     bool got_param = false;
     for (int attempt = 1; attempt <= PARAM1_RETRY_TIMES; attempt++) {
         memset(resp, 0, sizeof(resp));
@@ -545,6 +553,27 @@ static void stage2_probe_device(stage2_ctx_t *ctx, uint8_t dev_addr)
 }
 
 /* ---------------- 客户端任务 ---------------- */
+
+/**
+ * @brief 专门驱动 usb_host_client_handle_events() 的任务。
+ *
+ * 关键：IDF USB Host Library 的 bulk transfer 完成回调是在
+ * usb_host_client_handle_events() 内部派发的。如果执行 transfer 的任务自己
+ * 阻塞等信号量，同时又由它负责调用 handle_events，就会死锁。
+ * 因此把「事件 pumping」和「bulk 命令流程」拆成两个任务。
+ */
+static void stage2_client_events_task(void *arg)
+{
+    (void)arg;
+    ESP_LOGI(TAG, "USB Host client event 任务已启动");
+
+    while (1) {
+        esp_err_t err = usb_host_client_handle_events(s_ctx.client_hdl, portMAX_DELAY);
+        if (err != ESP_OK && err != ESP_ERR_TIMEOUT) {
+            ESP_LOGW(TAG, "usb_host_client_handle_events: %s", esp_err_to_name(err));
+        }
+    }
+}
 
 static void stage2_client_task(void *arg)
 {
@@ -592,14 +621,19 @@ static void stage2_client_task(void *arg)
     }
     ESP_LOGI(TAG, "USB Host client 已注册");
 
-    while (1) {
-        /* 让 client 处理事件；回调会置事件位。 */
-        usb_host_client_handle_events(s_ctx.client_hdl, pdMS_TO_TICKS(100));
+    xTaskCreate(stage2_client_events_task, "usb_client_events", 4096,
+                NULL, 5, NULL);
 
-        EventBits_t bits = xEventGroupGetBits(s_ctx.event_group);
+    while (1) {
+        /* 事件回调由 usb_client_events 任务置位，这里只处理业务动作。 */
+        EventBits_t bits = xEventGroupWaitBits(
+            s_ctx.event_group,
+            EV_NEW_DEV | EV_DEV_GONE,
+            pdTRUE,             /* 退出时清除已触发的位 */
+            pdFALSE,            /* 任一事件即可唤醒 */
+            portMAX_DELAY);
 
         if (bits & EV_DEV_GONE) {
-            xEventGroupClearBits(s_ctx.event_group, EV_DEV_GONE);
             ESP_LOGW(TAG, "已打开的设备断开，清理句柄");
             usb_device_handle_t dead_hdl = s_ctx.dev_hdl;
             if (dead_hdl != NULL) {
@@ -611,7 +645,6 @@ static void stage2_client_task(void *arg)
         }
 
         if (bits & EV_NEW_DEV) {
-            xEventGroupClearBits(s_ctx.event_group, EV_NEW_DEV);
             stage2_probe_device(&s_ctx, s_ctx.pending_addr);
         }
     }
