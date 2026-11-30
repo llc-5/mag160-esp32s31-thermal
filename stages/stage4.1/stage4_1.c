@@ -523,17 +523,24 @@ static void stage4_1_display_frame(const uint16_t *pixels)
     }
     span = hi - lo;
 
-    /* 4. 归一化到 0..255 */
-    for (int i = 0; i < IMG_PIXELS; i++) {
-        uint32_t v = pixels[i];
-        uint32_t idx;
-        if (v <= lo) {
-            s_indices[i] = 0;
-            continue;
+    /* 4. 归一化到 0..255，同时做水平镜像。
+       摄像头输出的像素是 X 轴反向的（左右颠倒），这里在写入索引图时
+       把每行倒序存放，等价于左右翻转一次，显示出来就与实际场景同向。
+       （PC 端 viewer.py 的 mirror 选项做的就是同一件事。） */
+    for (int y = 0; y < IMG_H; y++) {
+        const uint16_t *row = pixels + (uint32_t)y * IMG_W;
+        uint8_t *dst = s_indices + (uint32_t)y * IMG_W;
+        for (int x = 0; x < IMG_W; x++) {
+            uint32_t v = row[x];
+            uint32_t idx;
+            if (v <= lo) {
+                idx = 0;
+            } else {
+                idx = (v - lo) * 255U / span;
+                if (idx > 255U) idx = 255U;
+            }
+            dst[IMG_W - 1 - x] = (uint8_t)idx;   /* x 反向写入 */
         }
-        idx = (v - lo) * 255U / span;
-        if (idx > 255U) idx = 255U;
-        s_indices[i] = (uint8_t)idx;
     }
 
     /* 5. 缩放到 240x180 上屏（方案 B：横向拉满，保持 4:3，不拉伸变形） */
