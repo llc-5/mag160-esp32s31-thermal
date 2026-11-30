@@ -138,8 +138,10 @@ typedef struct {
 static stage4_ctx_t s_ctx;
 
 static uint16_t s_raw_frame[IMG_PIXELS];
+static uint16_t s_corr_frame[IMG_PIXELS];
 static uint32_t s_ffc_sum[IMG_PIXELS];
-static uint16_t s_ffc_ref[IMG_PIXELS];   /* 仅为 FFC 流程完整性保留，暂不参与显示 */
+static uint16_t s_ffc_ref[IMG_PIXELS];   /* 关快门参考帧（每像素固定偏差） */
+static uint32_t s_ffc_ref_mean;          /* 参考帧均值，FFC 减法后要加回，保持量级 */
 static uint8_t s_indices[IMG_PIXELS];
 static uint16_t s_palette[256];
 
@@ -370,26 +372,61 @@ static esp_err_t stage4_cmd(stage4_ctx_t *ctx, uint32_t cmd, uint32_t param,
 
 /* ---------------- 帧处理与显示 ---------------- */
 
+/* 百分位直方图参数：
+ * 原始帧含坏点(0/65535)和严重列固定图案噪声，min/max 会被极端值撑爆，
+ * 导致真实温差只剩 1~2 个色阶、画面"有颜色没实物"。
+ * 官方 PC 端 viewer.py 用的是 np.percentile(f, 1) / np.percentile(f, 99)，
+ * 这里用 4096 桶直方图等效实现 1%~99% 裁剪。 */
+#define HIST_BUCKETS   4096
+#define HIST_SHIFT     4          /* 65536 / 4096 */
+
+static uint16_t s_hist[HIST_BUCKETS];
+
 static void stage4_display_frame(const uint16_t *pixels)
 {
-    uint16_t min_v = 0xFFFF;
-    uint16_t max_v = 0;
-    uint32_t span;
+    uint32_t lo_count = (IMG_PIXELS * 1U) / 100U;     /* 1% 分位 */
+    uint32_t hi_count = (IMG_PIXELS * 99U) / 100U;    /* 99% 分位 */
+    uint32_t acc, lo_bin, hi_bin, lo, hi, span;
 
+    /* 1. 建直方图 */
+    memset(s_hist, 0, sizeof(s_hist));
     for (int i = 0; i < IMG_PIXELS; i++) {
-        uint16_t v = pixels[i];
-        if (v < min_v) min_v = v;
-        if (v > max_v) max_v = v;
+        s_hist[pixels[i] >> HIST_SHIFT]++;
     }
-    if (max_v <= min_v) {
-        max_v = (uint16_t)(min_v + 1);
-    }
-    span = (uint32_t)max_v - min_v;
 
+    /* 2. 累加求 1% / 99% 所在桶 */
+    acc = 0;
+    lo_bin = 0;
+    for (int b = 0; b < HIST_BUCKETS; b++) {
+        acc += s_hist[b];
+        if (acc >= lo_count) { lo_bin = (uint32_t)b; break; }
+    }
+    acc = 0;
+    hi_bin = HIST_BUCKETS - 1;
+    for (int b = 0; b < HIST_BUCKETS; b++) {
+        acc += s_hist[b];
+        if (acc >= hi_count) { hi_bin = (uint32_t)b; break; }
+    }
+
+    /* 3. 还原成像素值区间 */
+    lo = lo_bin << HIST_SHIFT;
+    hi = (hi_bin << HIST_SHIFT) | ((1U << HIST_SHIFT) - 1U);
+    if (hi <= lo) {
+        hi = lo + 1;
+    }
+    span = hi - lo;
+
+    /* 4. 归一化到 0..255 */
     for (int i = 0; i < IMG_PIXELS; i++) {
-        uint32_t v = ((uint32_t)pixels[i] - min_v) * 255U / span;
-        if (v > 255U) v = 255U;
-        s_indices[i] = (uint8_t)v;
+        uint32_t v = pixels[i];
+        uint32_t idx;
+        if (v <= lo) {
+            s_indices[i] = 0;
+            continue;
+        }
+        idx = (v - lo) * 255U / span;
+        if (idx > 255U) idx = 255U;
+        s_indices[i] = (uint8_t)idx;
     }
 
     LCD_ShowImage256(LCD_IMG_X0, LCD_IMG_Y0, IMG_W, IMG_H,
@@ -425,15 +462,32 @@ static void stage4_on_frame(stage4_ctx_t *ctx)
         if (ctx->ffc_captured >= FFC_CAPTURE_FRAMES) {
             xEventGroupSetBits(ctx->events, EV_FFC_OPEN);
         }
+        /* 采参考期间不刷新屏，避免快门关闭的黑帧闪一下 */
+        return;
+    }
+
+    /* FFC 完成后用「减法 + 加回均值」校正：
+     *   corr = raw - ref + mean(ref)
+     * 这一式子与官方 PC 端 magcam.py get_frame() 完全一致：
+     *   corr = raw.astype(int32) - ref.astype(int32); return corr + int(ref.mean())
+     * 减去 ref 是去掉每像素固定偏差（列固定图案噪声），
+     * 加回 mean(ref) 是保持整体量级不变——少了这一步就会全 0 变黑屏。 */
+    const uint16_t *disp_src = s_raw_frame;
+    if (ctx->ffc_done) {
+        int32_t ref_mean = (int32_t)s_ffc_ref_mean;
+        for (int i = 0; i < IMG_PIXELS; i++) {
+            int32_t v = (int32_t)s_raw_frame[i] - (int32_t)s_ffc_ref[i] + ref_mean;
+            if (v < 0) v = 0;
+            if (v > 65535) v = 65535;
+            s_corr_frame[i] = (uint16_t)v;
+        }
+        disp_src = s_corr_frame;
     }
 
     /* 持续上屏：每 DISPLAY_EVERY_N_FRAMES 帧刷新一次。
-       阶段 4 显示 raw 原始帧，套正式铁红 LUT。
-       FFC 仍按开机/周期执行（快门动作与采集都在），但其减法校正暂不参与显示——
-       关快门参考偏高，相减会全 0 变黑屏（阶段 3 已验证该现象）。
-       待 FFC 算法重新推导后再启用校正。 */
+       统一走 1%~99% 百分位拉伸（与 PC 端 auto_range 一致），避免坏点撑爆量程。 */
     if ((ctx->frame_count % DISPLAY_EVERY_N_FRAMES) == 0) {
-        stage4_display_frame(s_raw_frame);
+        stage4_display_frame(disp_src);
     }
 
     /* 开机自动 FFC：首帧上屏、预热若干帧后触发一次 */
@@ -870,13 +924,18 @@ static void stage4_client_task(void *arg)
             uint8_t resp[PARAM1_RESPONSE_BYTES];
             size_t resp_len = 0;
 
-            ESP_LOGI(TAG, "FFC：关闭快门，采集中...");
+            ESP_LOGI(TAG, "FFC：关闭快门，等待稳定...");
             err = stage4_cmd(&s_ctx, CMD_SET_SHUTTER, 0, false,
                              resp, sizeof(resp), &resp_len);
             if (err == ESP_OK) {
+                /* 官方 PC 端 trigger_ffc(settle=0.4)：关快门后等 0.4 秒，
+                 * 让快门机械动作到位、传感器输出稳定，再开始采参考帧。
+                 * 少了这个等待会采到过渡帧，参考值虚高，校正后全黑。 */
+                vTaskDelay(pdMS_TO_TICKS(400));
                 memset(s_ffc_sum, 0, sizeof(s_ffc_sum));
                 s_ctx.ffc_captured = 0;
                 s_ctx.ffc_phase = FFC_CAPTURING;
+                ESP_LOGI(TAG, "FFC：快门已关，开始采集 %d 帧参考", FFC_CAPTURE_FRAMES);
             } else {
                 ESP_LOGE(TAG, "FFC 关快门失败: %s", esp_err_to_name(err));
             }
@@ -887,13 +946,19 @@ static void stage4_client_task(void *arg)
             uint8_t resp[PARAM1_RESPONSE_BYTES];
             size_t resp_len = 0;
 
-            ESP_LOGI(TAG, "FFC：打开快门...");
+            /* 先算参考帧和它的均值，再开快门 */
+            uint64_t sum = 0;
+            for (int i = 0; i < IMG_PIXELS; i++) {
+                s_ffc_ref[i] = (uint16_t)(s_ffc_sum[i] / FFC_CAPTURE_FRAMES);
+                sum += s_ffc_ref[i];
+            }
+            s_ffc_ref_mean = (uint32_t)(sum / IMG_PIXELS);
+
+            ESP_LOGI(TAG, "FFC：参考帧均值=%" PRIu32 "，打开快门...", s_ffc_ref_mean);
             err = stage4_cmd(&s_ctx, CMD_SET_SHUTTER, 1, false,
                              resp, sizeof(resp), &resp_len);
             if (err == ESP_OK) {
-                for (int i = 0; i < IMG_PIXELS; i++) {
-                    s_ffc_ref[i] = (uint16_t)(s_ffc_sum[i] / FFC_CAPTURE_FRAMES);
-                }
+                vTaskDelay(pdMS_TO_TICKS(400));   /* 等快门完全打开再恢复正常显示 */
                 s_ctx.ffc_phase = FFC_IDLE;
                 s_ctx.ffc_done = true;
                 s_ctx.last_ffc_tick = xTaskGetTickCount();
