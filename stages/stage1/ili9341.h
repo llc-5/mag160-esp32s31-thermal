@@ -52,4 +52,10 @@ void LCD_ShowImage256Fit(uint16_t x, uint16_t y,
 void LCD_ShowPacked(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                     const uint16_t *palette, const uint8_t *packed, uint8_t bpp);
 
+/* 画一个 1bpp 位图（行对齐、高位优先，每行 ceil(w/8) 字节）。
+ * 用于显示点阵文字：bit=1 画 fg，bit=0 画 bg。
+ * 一次开窗、逐行发送，24x24 的字大约几十微秒。 */
+void LCD_DrawBitmap1bpp(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                        const uint8_t *bmp, uint16_t fg, uint16_t bg);
+
 #endif

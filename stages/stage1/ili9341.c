@@ -327,6 +327,49 @@ void LCD_ShowPacked(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
     blit_indexed(x, y, w, h, w, h, palette, packed, bpp);
 }
 
+void LCD_DrawBitmap1bpp(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
+                        const uint8_t *bmp, uint16_t fg, uint16_t bg)
+{
+    static uint8_t line[LCD_WIDTH * 2];
+    uint8_t  cmd = 0x2C;
+    uint16_t row_bytes;
+    uint16_t r, i;
+
+    if (bmp == NULL || w == 0 || h == 0) {
+        return;
+    }
+    if (x >= LCD_WIDTH || y >= LCD_HEIGHT) {
+        return;
+    }
+    if (x + w > LCD_WIDTH) {
+        w = (uint16_t)(LCD_WIDTH - x);
+    }
+    if (y + h > LCD_HEIGHT) {
+        h = (uint16_t)(LCD_HEIGHT - y);
+    }
+
+    row_bytes = (uint16_t)((w + 7u) / 8u);
+
+    ili9341_set_window(x, y, (uint16_t)(x + w - 1), (uint16_t)(y + h - 1));
+
+    cs_low();
+    gpio_set_level(PIN_DC, 0);
+    spi_tx(&cmd, 1);
+    gpio_set_level(PIN_DC, 1);
+
+    for (r = 0; r < h; r++) {
+        const uint8_t *src = bmp + (uint32_t)r * row_bytes;
+        for (i = 0; i < w; i++) {
+            uint8_t bit = (uint8_t)((src[i >> 3] >> (7 - (i & 7))) & 1u);
+            uint16_t c = bit ? fg : bg;
+            line[i * 2]     = (uint8_t)(c >> 8);
+            line[i * 2 + 1] = (uint8_t)(c & 0xFF);
+        }
+        spi_tx(line, (uint32_t)w * 2);
+    }
+    cs_high();
+}
+
 void ili9341_init(void)
 {
     gpio_config_t io;

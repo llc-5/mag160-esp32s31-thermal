@@ -1,0 +1,1095 @@
+/* ============================================================================
+ * 阶段 4：正式铁红（ironbow）伪彩 + 160×120 居中 1:1 实时显示
+ *
+ * 本阶段目标：
+ *   1. 沿用阶段 3 已验证的 USB 取流 / 帧同步 / FFC 采集链路；
+ *   2. 调色板换成正式 ironbow 256 级 LUT（与官方 PC 端「铁红」一致）；
+ *   3. 160×120 画面居中、1:1 不缩放；
+ *   4. raw 帧每 DISPLAY_EVERY_N_FRAMES 帧刷新一次，画面持续跟随。
+ *
+ * 调色板来源：PC 端 viewer.py 的 make_lut('ironbow') 6 锚点线性插值，
+ * 已离线生成 256 级 RGB565 表内嵌（见 s_ironbow_lut）。
+ *
+ * 说明：FFC 流程保留（开机+周期），但减法校正暂不参与显示，避免阶段 3 的黑屏问题。
+ * ========================================================================== */
+
+#include <inttypes.h>
+#include <string.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+#include "esp_err.h"
+#include "esp_intr_alloc.h"
+#include "esp_log.h"
+
+#include "usb/usb_host.h"
+#include "usb/usb_helpers.h"
+
+#include "ili9341.h"
+#include "stage4_1.h"
+
+static const char *TAG = "STAGE4.1";
+
+/* ---------------- 协议常量 ---------------- */
+
+#define MAG160_VID              0x833C
+#define MAG160_PID_1            0x0001
+#define MAG160_PID_2            0x0002
+
+#define EP_CMD_OUT              0x03
+#define EP_CMD_IN               0x82
+#define EP_IMG_IN               0x81
+
+#define CMD_GET_PARAM1          0x6BB6B66BU
+#define CMD_SET_SHUTTER         0x6BB6B672U
+#define CMD_START_XFER          0x6BB6B673U
+#define CMD_STOP_XFER           0x6BB6B674U
+
+#define ACK_GET_PARAM1          0x5BB5B55BU
+
+#define IMG_W                   160
+#define IMG_H                   120
+#define IMG_PIXELS              (IMG_W * IMG_H)
+#define HDR_LEN                 28
+#define TAIL_LEN                28
+#define PAYLOAD_BYTES           (IMG_W * IMG_H * 2)
+#define FRAME_PERIOD            (HDR_LEN + PAYLOAD_BYTES + TAIL_LEN)
+
+#define FRAME_MAGIC_B0          0x1B
+#define FRAME_MAGIC_B1          0xB1
+#define FRAME_MAGIC_B2          0xB1
+#define FRAME_MAGIC_B3          0x1B
+
+/* 0x1BB1B11C 按 little-endian 发线：1C B1 B1 1B */
+#define TAIL_MAGIC_B0           0x1C
+#define TAIL_MAGIC_B1           0xB1
+#define TAIL_MAGIC_B2           0xB1
+#define TAIL_MAGIC_B3           0x1B
+
+#define STREAM_CHUNK            4096      /* EP MPS=64 的整数倍 */
+#define COMMAND_PACKET_SIZE     8
+#define PARAM1_RESPONSE_BYTES   64
+
+#define PARAM1_RETRY_TIMES      6
+#define PARAM1_RETRY_DELAY_MS   150
+
+#define FFC_WARMUP_FRAMES       10
+#define FFC_CAPTURE_FRAMES      5
+#define FFC_INTERVAL_MS         30000
+
+/* 显示布局（方案 B：横向拉满，保持 4:3）
+ *   源图 160×120 → 放大到 240×180，x 满宽、y 居中
+ *   240×180 起点 (0, 70)，上下各留 70 像素黑边
+ *   上方空白区放模式文字 */
+#define DISP_W                  240
+#define DISP_H                  180
+#define LCD_IMG_X0              ((LCD_WIDTH - DISP_W) / 2)     /* = 0 */
+#define LCD_IMG_Y0              ((LCD_HEIGHT - DISP_H) / 2)    /* = 70 */
+#define DISPLAY_EVERY_N_FRAMES  3
+
+/* 上方空白区：y 0..69，高 70。24px 文字居中 */
+#define TOP_BAR_H               LCD_IMG_Y0                     /* 70 */
+#define GLYPH_W                 24
+#define GLYPH_H                 24
+#define MODE_TEXT_Y             ((TOP_BAR_H - GLYPH_H) / 2)    /* = 23 */
+
+/* ---------------- 事件位 ---------------- */
+
+#define EV_NEW_DEV              (1U << 0)
+#define EV_DEV_GONE             (1U << 1)
+#define EV_FFC_CLOSE            (1U << 2)
+#define EV_FFC_OPEN             (1U << 3)
+
+typedef enum {
+    FFC_IDLE = 0,
+    FFC_CAPTURING,
+} ffc_phase_t;
+
+typedef struct {
+    SemaphoreHandle_t sem;
+    usb_transfer_status_t status;
+    int actual_num_bytes;
+    bool completed;
+} stage4_1_xfer_result_t;
+
+typedef struct {
+    usb_host_client_handle_t client_hdl;
+    usb_device_handle_t dev_hdl;
+    uint8_t pending_addr;
+
+    EventGroupHandle_t events;
+
+    SemaphoreHandle_t cmd_done;
+    stage4_1_xfer_result_t cmd_result;
+
+    SemaphoreHandle_t stream_done;
+    stage4_1_xfer_result_t stream_result;
+
+    volatile bool stream_stop;
+    volatile ffc_phase_t ffc_phase;
+    volatile uint32_t ffc_captured;
+    volatile bool ffc_done;
+    volatile bool ffc_initial_done;
+    volatile bool first_frame_shown;
+    TickType_t last_ffc_tick;
+
+    uint32_t frame_count;
+    TickType_t fps_tick;
+    uint32_t fps_frames;
+
+    /* 帧同步状态机 */
+    volatile bool in_frame;
+    uint32_t magic_shift;
+    uint32_t frame_len;
+    uint8_t frame_buf[FRAME_PERIOD];
+} stage4_1_ctx_t;
+
+static stage4_1_ctx_t s_ctx;
+
+static uint16_t s_raw_frame[IMG_PIXELS];
+static uint16_t s_corr_frame[IMG_PIXELS];
+static uint32_t s_ffc_sum[IMG_PIXELS];
+static uint16_t s_ffc_ref[IMG_PIXELS];   /* 关快门参考帧（每像素固定偏差） */
+static uint32_t s_ffc_ref_mean;          /* 参考帧均值，FFC 减法后要加回，保持量级 */
+static uint8_t s_indices[IMG_PIXELS];
+static uint16_t s_palette[256];
+
+/* ---------------- 小工具 ---------------- */
+
+static const char *stage4_1_speed_name(usb_speed_t speed)
+{
+    switch (speed) {
+    case USB_SPEED_LOW:  return "LOW";
+    case USB_SPEED_FULL: return "FULL";
+    case USB_SPEED_HIGH: return "HIGH";
+    default:             return "UNKNOWN";
+    }
+}
+
+static const char *stage4_1_xfer_status_name(usb_transfer_status_t status)
+{
+    switch (status) {
+    case USB_TRANSFER_STATUS_COMPLETED: return "COMPLETED";
+    case USB_TRANSFER_STATUS_ERROR:     return "ERROR";
+    case USB_TRANSFER_STATUS_TIMED_OUT: return "TIMED_OUT";
+    case USB_TRANSFER_STATUS_CANCELED:  return "CANCELED";
+    case USB_TRANSFER_STATUS_STALL:     return "STALL";
+    case USB_TRANSFER_STATUS_OVERFLOW:  return "OVERFLOW";
+    case USB_TRANSFER_STATUS_SKIPPED:   return "SKIPPED";
+    case USB_TRANSFER_STATUS_NO_DEVICE: return "NO_DEVICE";
+    default:                            return "UNKNOWN";
+    }
+}
+
+static uint32_t stage4_1_read_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0]
+         | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16)
+         | ((uint32_t)p[3] << 24);
+}
+
+static bool stage4_1_is_mag160(const usb_device_desc_t *desc)
+{
+    return desc->idVendor == MAG160_VID &&
+           (desc->idProduct == MAG160_PID_1 || desc->idProduct == MAG160_PID_2);
+}
+
+/* 铁红（ironbow）256 级 RGB565 调色板
+ * 由 PC 端 viewer.py make_lut('ironbow') 的 6 个锚点线性插值生成：
+ *   (0,0,0) (40,0,90) (160,30,90) (230,90,30) (255,180,30) (255,255,220)
+ * 与官方 PC 端「铁红」显示一致。 */
+static const uint16_t s_ironbow_lut[256] = {
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0001, 0x0001,
+    0x0001, 0x0001, 0x0001, 0x0002, 0x0802, 0x0802, 0x0802, 0x0802,
+    0x0802, 0x0803, 0x0803, 0x0803, 0x0803, 0x0803, 0x0803, 0x0804,
+    0x0804, 0x1004, 0x1004, 0x1004, 0x1005, 0x1005, 0x1005, 0x1005,
+    0x1005, 0x1005, 0x1006, 0x1006, 0x1006, 0x1006, 0x1806, 0x1806,
+    0x1807, 0x1807, 0x1807, 0x1807, 0x1807, 0x1808, 0x1808, 0x1808,
+    0x1808, 0x1808, 0x1808, 0x2009, 0x2009, 0x2009, 0x2009, 0x2009,
+    0x2009, 0x200A, 0x200A, 0x200A, 0x200A, 0x200A, 0x200B, 0x280B,
+    0x280B, 0x280B, 0x280B, 0x280B, 0x300B, 0x300B, 0x300B, 0x300B,
+    0x382B, 0x382B, 0x382B, 0x382B, 0x382B, 0x402B, 0x402B, 0x402B,
+    0x404B, 0x484B, 0x484B, 0x484B, 0x484B, 0x504B, 0x504B, 0x504B,
+    0x504B, 0x586B, 0x586B, 0x586B, 0x586B, 0x586B, 0x606B, 0x606B,
+    0x606B, 0x608B, 0x688B, 0x688B, 0x688B, 0x688B, 0x708B, 0x708B,
+    0x708B, 0x708B, 0x78AB, 0x78AB, 0x78AB, 0x78AB, 0x78AB, 0x80AB,
+    0x80AB, 0x80AB, 0x80CB, 0x88CB, 0x88CB, 0x88CB, 0x88CB, 0x90CB,
+    0x90CB, 0x90CB, 0x90CB, 0x98EB, 0x98EB, 0x98EB, 0x98EB, 0x98EB,
+    0xA0EB, 0xA10B, 0xA10A, 0xA10A, 0xA10A, 0xA12A, 0xA92A, 0xA92A,
+    0xA92A, 0xA94A, 0xA949, 0xA949, 0xB149, 0xB169, 0xB169, 0xB169,
+    0xB189, 0xB188, 0xB188, 0xB988, 0xB9A8, 0xB9A8, 0xB9A8, 0xB9A8,
+    0xB9C8, 0xC1C7, 0xC1C7, 0xC1C7, 0xC1E7, 0xC1E7, 0xC1E7, 0xC207,
+    0xCA06, 0xCA06, 0xCA06, 0xCA26, 0xCA26, 0xCA26, 0xD226, 0xD246,
+    0xD245, 0xD245, 0xD245, 0xD265, 0xDA65, 0xDA65, 0xDA85, 0xDA84,
+    0xDA84, 0xDA84, 0xDAA4, 0xE2A4, 0xE2A4, 0xE2A4, 0xE2C4, 0xE2C3,
+    0xE2C3, 0xE2E3, 0xE2E3, 0xEB03, 0xEB23, 0xEB23, 0xEB43, 0xEB43,
+    0xEB63, 0xEB63, 0xEB83, 0xEB83, 0xEBA3, 0xEBC3, 0xEBC3, 0xEBE3,
+    0xF3E3, 0xF403, 0xF403, 0xF423, 0xF423, 0xF443, 0xF443, 0xF463,
+    0xF483, 0xF483, 0xF4A3, 0xF4A3, 0xF4C3, 0xFCC3, 0xFCE3, 0xFCE3,
+    0xFD03, 0xFD23, 0xFD23, 0xFD43, 0xFD43, 0xFD63, 0xFD63, 0xFD83,
+    0xFD83, 0xFDA4, 0xFDC5, 0xFDC5, 0xFDE6, 0xFDE7, 0xFE08, 0xFE28,
+    0xFE29, 0xFE4A, 0xFE6B, 0xFE6C, 0xFE8C, 0xFE8D, 0xFEAE, 0xFECF,
+    0xFECF, 0xFEF0, 0xFEF1, 0xFF12, 0xFF33, 0xFF33, 0xFF54, 0xFF55,
+    0xFF76, 0xFF96, 0xFF97, 0xFFB8, 0xFFD9, 0xFFDA, 0xFFFA, 0xFFFB,
+};
+
+static void stage4_1_init_palette(void)
+{
+    for (int i = 0; i < 256; i++) {
+        s_palette[i] = s_ironbow_lut[i];
+    }
+}
+
+/* ---------------- 模式文字（24x24 中文点阵） ---------------- */
+
+/* 24x24 中文点阵，SimHei 渲染，1bpp 行优先，每行 3 字节 / 每字 72 字节。
+ * 顺序：铁(0) 红(1) 彩(2) 虹(3) 白(4) 热(5)
+ * 阶段 4.1 只用「铁红」，彩虹/白热留给阶段 5 三按键切换复用。 */
+static const uint8_t s_mode_glyphs[6][72] = {
+    { /* 铁 */
+        0x00, 0x00, 0x00, 0x0C, 0x01, 0x80, 0x0C, 0x09, 0x80, 0x1C, 0x1D, 0x80,
+        0x1F, 0xD9, 0x80, 0x3F, 0xDF, 0xF8, 0x30, 0x1F, 0xF8, 0x60, 0x31, 0x80,
+        0x7F, 0xB1, 0x80, 0x3F, 0xA1, 0x80, 0x0C, 0x01, 0x80, 0x0C, 0x3F, 0xFC,
+        0x3F, 0xBF, 0xFC, 0x3F, 0x83, 0xC0, 0x0C, 0x03, 0xC0, 0x0C, 0x03, 0x60,
+        0x0C, 0x86, 0x60, 0x0D, 0xC6, 0x30, 0x0F, 0x8C, 0x38, 0x0E, 0x38, 0x1C,
+        0x0C, 0x70, 0x0E, 0x00, 0x60, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    },
+    { /* 红 */
+        0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x0E, 0x00, 0x00, 0x0C, 0x00, 0x00,
+        0x0C, 0x1F, 0xFE, 0x18, 0x1F, 0xFE, 0x38, 0xC0, 0xC0, 0x30, 0xC0, 0xC0,
+        0x61, 0x80, 0xC0, 0xFF, 0x80, 0xC0, 0xFF, 0x00, 0xC0, 0x06, 0x00, 0xC0,
+        0x0E, 0x00, 0xC0, 0x0C, 0x00, 0xC0, 0x18, 0x00, 0xC0, 0x7F, 0xC0, 0xC0,
+        0x7F, 0x80, 0xC0, 0x20, 0x00, 0xC0, 0x00, 0x00, 0xC0, 0x00, 0xE0, 0xC0,
+        0x0F, 0xE0, 0xC0, 0x7F, 0x3F, 0xFF, 0x70, 0x3F, 0xFF, 0x00, 0x00, 0x00,
+    },
+    { /* 彩 */
+        0x00, 0x00, 0x00, 0x00, 0x3C, 0x04, 0x3F, 0xFC, 0x0E, 0x3F, 0xC0, 0x1C,
+        0x01, 0x04, 0x38, 0x11, 0x8E, 0x70, 0x31, 0x8D, 0xE0, 0x19, 0x9D, 0xC0,
+        0x18, 0x98, 0x04, 0x08, 0x80, 0x0E, 0x01, 0x80, 0x1C, 0x01, 0xC0, 0x38,
+        0x3F, 0xFE, 0x70, 0x3F, 0xFF, 0xE0, 0x03, 0x81, 0xC0, 0x07, 0xF0, 0x06,
+        0x07, 0xF8, 0x0F, 0x0D, 0x9C, 0x1E, 0x1D, 0x8E, 0x3C, 0x39, 0x84, 0x70,
+        0x71, 0x81, 0xE0, 0x61, 0x83, 0xC0, 0x01, 0x83, 0x00, 0x00, 0x00, 0x00,
+    },
+    { /* 虹 */
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x02, 0x00, 0x00,
+        0x02, 0x0F, 0xFE, 0x02, 0x07, 0xFE, 0x3F, 0xE0, 0x60, 0x37, 0x60, 0x60,
+        0x32, 0x60, 0x60, 0x32, 0x60, 0x60, 0x32, 0x60, 0x60, 0x32, 0x60, 0x60,
+        0x32, 0x60, 0x60, 0x3F, 0xE0, 0x60, 0x3F, 0xE0, 0x60, 0x32, 0x20, 0x60,
+        0x32, 0x00, 0x60, 0x02, 0x60, 0x60, 0x02, 0x60, 0x60, 0x03, 0x60, 0x60,
+        0x7F, 0xF7, 0xFF, 0x7C, 0x3F, 0xFF, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00,
+    },
+    { /* 白 */
+        0x00, 0x00, 0x00, 0x00, 0x70, 0x00, 0x00, 0x60, 0x00, 0x00, 0x60, 0x00,
+        0x0F, 0xFF, 0xF0, 0x0F, 0xFF, 0xF8, 0x0C, 0x00, 0x18, 0x0C, 0x00, 0x18,
+        0x0C, 0x00, 0x18, 0x0C, 0x00, 0x18, 0x0C, 0x00, 0x18, 0x0F, 0xFF, 0xF8,
+        0x0F, 0xFF, 0xF8, 0x0C, 0x00, 0x18, 0x0C, 0x00, 0x18, 0x0C, 0x00, 0x18,
+        0x0C, 0x00, 0x18, 0x0C, 0x00, 0x18, 0x0C, 0x00, 0x38, 0x0F, 0xFF, 0xF8,
+        0x0C, 0x00, 0x38, 0x0C, 0x00, 0x18, 0x0C, 0x00, 0x18, 0x00, 0x00, 0x00,
+    },
+    { /* 热 */
+        0x04, 0x00, 0x00, 0x0C, 0x06, 0x00, 0x0C, 0x06, 0x00, 0x0C, 0x06, 0x00,
+        0x0C, 0x0F, 0xE0, 0x7F, 0xBF, 0xE0, 0x0E, 0x06, 0x60, 0x0C, 0x06, 0x60,
+        0x0C, 0x86, 0x60, 0x0F, 0xBE, 0x60, 0x7F, 0x1C, 0x60, 0x7C, 0x0E, 0x60,
+        0x0C, 0x1F, 0xE4, 0x0C, 0x19, 0xA6, 0x0C, 0x30, 0x3C, 0x3C, 0x70, 0x1C,
+        0x18, 0x60, 0x08, 0x00, 0x00, 0x10, 0x30, 0x04, 0x30, 0x31, 0x86, 0x18,
+        0x71, 0x86, 0x1C, 0x60, 0xC3, 0x0C, 0xC0, 0xC2, 0x0C, 0x00, 0x00, 0x00,
+    },
+};
+
+/* 当前调色板模式。阶段 4.1 固定铁红；阶段 5 由按键改写。 */
+typedef enum {
+    PAL_MODE_IRONBOW = 0,
+    PAL_MODE_RAINBOW,
+    PAL_MODE_WHITEHOT,
+} pal_mode_t;
+
+static volatile pal_mode_t s_pal_mode = PAL_MODE_IRONBOW;
+
+/* 每个模式对应两个字的字模下标 */
+static void stage4_1_mode_glyph_idx(pal_mode_t mode, int *g0, int *g1)
+{
+    switch (mode) {
+    case PAL_MODE_RAINBOW:  *g0 = 2; *g1 = 3; break;  /* 彩虹 */
+    case PAL_MODE_WHITEHOT: *g0 = 4; *g1 = 5; break;  /* 白热 */
+    case PAL_MODE_IRONBOW:
+    default:                *g0 = 0; *g1 = 1; break;  /* 铁红 */
+    }
+}
+
+/* 在上方空白区居中画出模式名（两个字） */
+static void stage4_1_draw_mode_text(pal_mode_t mode)
+{
+    int g0 = 0, g1 = 1;
+    uint16_t text_w = GLYPH_W * 2;
+    uint16_t x0 = (uint16_t)((LCD_WIDTH - text_w) / 2);
+
+    stage4_1_mode_glyph_idx(mode, &g0, &g1);
+
+    /* 先铺一条黑底，清掉上一次的文字残影 */
+    ili9341_fill_rect(0, 0, LCD_WIDTH, TOP_BAR_H, 0x0000);
+
+    /* 白字黑底 */
+    LCD_DrawBitmap1bpp(x0, MODE_TEXT_Y, GLYPH_W, GLYPH_H,
+                       s_mode_glyphs[g0], 0xFFFF, 0x0000);
+    LCD_DrawBitmap1bpp((uint16_t)(x0 + GLYPH_W), MODE_TEXT_Y, GLYPH_W, GLYPH_H,
+                       s_mode_glyphs[g1], 0xFFFF, 0x0000);
+}
+
+/* ---------------- USB transfer 封装 ---------------- */
+
+static void stage4_1_transfer_cb(usb_transfer_t *transfer)
+{
+    stage4_1_xfer_result_t *result = (stage4_1_xfer_result_t *)transfer->context;
+
+    result->status = transfer->status;
+    result->actual_num_bytes = transfer->actual_num_bytes;
+    result->completed = true;
+    if (result->sem != NULL) {
+        xSemaphoreGive(result->sem);
+    }
+}
+
+static esp_err_t stage4_1_submit_and_wait(usb_transfer_t *transfer,
+                                        stage4_1_xfer_result_t *result)
+{
+    esp_err_t err;
+    SemaphoreHandle_t sem = result->sem;
+
+    memset(result, 0, sizeof(*result));
+    result->sem = sem;
+    result->status = USB_TRANSFER_STATUS_ERROR;
+
+    if (result->sem != NULL) {
+        xSemaphoreTake(result->sem, 0);
+    }
+
+    transfer->context = result;
+    transfer->callback = stage4_1_transfer_cb;
+
+    err = usb_host_transfer_submit(transfer);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "提交 transfer 失败: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    if (result->sem != NULL) {
+        /* IDF usb_host 不支持 transfer timeout，这里等回调。 */
+        xSemaphoreTake(result->sem, portMAX_DELAY);
+    }
+
+    if (!result->completed) {
+        ESP_LOGE(TAG, "transfer 回调未标记完成");
+        return ESP_FAIL;
+    }
+    if (result->status != USB_TRANSFER_STATUS_COMPLETED) {
+        ESP_LOGE(TAG, "transfer 失败: %s (%d bytes)",
+                 stage4_1_xfer_status_name(result->status), result->actual_num_bytes);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t stage4_1_bulk_out(stage4_1_ctx_t *ctx, uint8_t endpoint,
+                                 const uint8_t *data, size_t len)
+{
+    usb_transfer_t *transfer = NULL;
+    esp_err_t err = usb_host_transfer_alloc(COMMAND_PACKET_SIZE, 0, &transfer);
+    if (err != ESP_OK || transfer == NULL) {
+        ESP_LOGE(TAG, "分配 OUT transfer 失败: %s", esp_err_to_name(err));
+        return err == ESP_OK ? ESP_ERR_NO_MEM : err;
+    }
+
+    memset(transfer->data_buffer, 0, COMMAND_PACKET_SIZE);
+    memcpy(transfer->data_buffer, data, len);
+
+    transfer->device_handle = ctx->dev_hdl;
+    transfer->bEndpointAddress = endpoint;
+    transfer->num_bytes = (int)len;
+    transfer->actual_num_bytes = 0;
+    transfer->timeout_ms = 0;
+
+    err = stage4_1_submit_and_wait(transfer, &ctx->cmd_result);
+    usb_host_transfer_free(transfer);
+    return err;
+}
+
+static esp_err_t stage4_1_bulk_in(stage4_1_ctx_t *ctx, uint8_t endpoint,
+                                uint8_t *out_buf, size_t out_buf_size,
+                                size_t *actual_len)
+{
+    usb_transfer_t *transfer = NULL;
+    esp_err_t err = usb_host_transfer_alloc(out_buf_size, 0, &transfer);
+    if (err != ESP_OK || transfer == NULL) {
+        ESP_LOGE(TAG, "分配 IN transfer 失败: %s", esp_err_to_name(err));
+        return err == ESP_OK ? ESP_ERR_NO_MEM : err;
+    }
+
+    transfer->device_handle = ctx->dev_hdl;
+    transfer->bEndpointAddress = endpoint;
+    transfer->num_bytes = (int)out_buf_size;
+    transfer->actual_num_bytes = 0;
+    transfer->timeout_ms = 0;
+
+    err = stage4_1_submit_and_wait(transfer, &ctx->cmd_result);
+    if (err != ESP_OK) {
+        usb_host_transfer_free(transfer);
+        return err;
+    }
+
+    *actual_len = (size_t)ctx->cmd_result.actual_num_bytes;
+    if (*actual_len > out_buf_size) {
+        *actual_len = out_buf_size;
+    }
+    memcpy(out_buf, transfer->data_buffer, *actual_len);
+
+    usb_host_transfer_free(transfer);
+    return ESP_OK;
+}
+
+static esp_err_t stage4_1_cmd(stage4_1_ctx_t *ctx, uint32_t cmd, uint32_t param,
+                            bool cmd_only, uint8_t *resp, size_t resp_size,
+                            size_t *resp_len)
+{
+    uint8_t tx[COMMAND_PACKET_SIZE];
+    size_t tx_len = cmd_only ? 4 : COMMAND_PACKET_SIZE;
+
+    memset(tx, 0, sizeof(tx));
+    tx[0] = (uint8_t)(cmd & 0xFF);
+    tx[1] = (uint8_t)((cmd >> 8) & 0xFF);
+    tx[2] = (uint8_t)((cmd >> 16) & 0xFF);
+    tx[3] = (uint8_t)((cmd >> 24) & 0xFF);
+
+    if (!cmd_only) {
+        tx[4] = (uint8_t)(param & 0xFF);
+        tx[5] = (uint8_t)((param >> 8) & 0xFF);
+        tx[6] = (uint8_t)((param >> 16) & 0xFF);
+        tx[7] = (uint8_t)((param >> 24) & 0xFF);
+    }
+
+    esp_err_t err = stage4_1_bulk_out(ctx, EP_CMD_OUT, tx, tx_len);
+    if (err != ESP_OK) {
+        return err;
+    }
+    return stage4_1_bulk_in(ctx, EP_CMD_IN, resp, resp_size, resp_len);
+}
+
+/* ---------------- 帧处理与显示 ---------------- */
+
+/* 百分位直方图参数：
+ * 原始帧含坏点(0/65535)和严重列固定图案噪声，min/max 会被极端值撑爆，
+ * 导致真实温差只剩 1~2 个色阶、画面"有颜色没实物"。
+ * 官方 PC 端 viewer.py 用的是 np.percentile(f, 1) / np.percentile(f, 99)，
+ * 这里用 4096 桶直方图等效实现 1%~99% 裁剪。 */
+#define HIST_BUCKETS   4096
+#define HIST_SHIFT     4          /* 65536 / 4096 */
+
+static uint16_t s_hist[HIST_BUCKETS];
+
+static void stage4_1_display_frame(const uint16_t *pixels)
+{
+    uint32_t lo_count = (IMG_PIXELS * 1U) / 100U;     /* 1% 分位 */
+    uint32_t hi_count = (IMG_PIXELS * 99U) / 100U;    /* 99% 分位 */
+    uint32_t acc, lo_bin, hi_bin, lo, hi, span;
+
+    /* 1. 建直方图 */
+    memset(s_hist, 0, sizeof(s_hist));
+    for (int i = 0; i < IMG_PIXELS; i++) {
+        s_hist[pixels[i] >> HIST_SHIFT]++;
+    }
+
+    /* 2. 累加求 1% / 99% 所在桶 */
+    acc = 0;
+    lo_bin = 0;
+    for (int b = 0; b < HIST_BUCKETS; b++) {
+        acc += s_hist[b];
+        if (acc >= lo_count) { lo_bin = (uint32_t)b; break; }
+    }
+    acc = 0;
+    hi_bin = HIST_BUCKETS - 1;
+    for (int b = 0; b < HIST_BUCKETS; b++) {
+        acc += s_hist[b];
+        if (acc >= hi_count) { hi_bin = (uint32_t)b; break; }
+    }
+
+    /* 3. 还原成像素值区间 */
+    lo = lo_bin << HIST_SHIFT;
+    hi = (hi_bin << HIST_SHIFT) | ((1U << HIST_SHIFT) - 1U);
+    if (hi <= lo) {
+        hi = lo + 1;
+    }
+    span = hi - lo;
+
+    /* 4. 归一化到 0..255 */
+    for (int i = 0; i < IMG_PIXELS; i++) {
+        uint32_t v = pixels[i];
+        uint32_t idx;
+        if (v <= lo) {
+            s_indices[i] = 0;
+            continue;
+        }
+        idx = (v - lo) * 255U / span;
+        if (idx > 255U) idx = 255U;
+        s_indices[i] = (uint8_t)idx;
+    }
+
+    /* 5. 缩放到 240x180 上屏（方案 B：横向拉满，保持 4:3，不拉伸变形） */
+    LCD_ShowImage256Fit(LCD_IMG_X0, LCD_IMG_Y0,
+                        IMG_W, IMG_H,          /* 源 160x120 */
+                        DISP_W, DISP_H,        /* 目标 240x180 */
+                        s_palette, s_indices);
+}
+
+static void stage4_1_on_frame(stage4_1_ctx_t *ctx)
+{
+    uint32_t dev_frame_id = stage4_1_read_le32(ctx->frame_buf + 4);
+
+    ctx->frame_count++;
+
+    for (int i = 0; i < IMG_PIXELS; i++) {
+        s_raw_frame[i] = (uint16_t)ctx->frame_buf[HDR_LEN + 2 * i]
+                       | (uint16_t)(((uint16_t)ctx->frame_buf[HDR_LEN + 2 * i + 1]) << 8);
+    }
+
+    if (!ctx->first_frame_shown) {
+        ESP_LOGI(TAG, "========================================");
+        ESP_LOGI(TAG, "已读取到第一帧图像，正在上屏显示");
+        ESP_LOGI(TAG, "设备帧号=%" PRIu32 ", 帧长=%u bytes", dev_frame_id, FRAME_PERIOD);
+        ESP_LOGI(TAG, "========================================");
+        stage4_1_display_frame(s_raw_frame);
+        ctx->first_frame_shown = true;
+    }
+
+    if (ctx->ffc_phase == FFC_CAPTURING) {
+        for (int i = 0; i < IMG_PIXELS; i++) {
+            s_ffc_sum[i] += s_raw_frame[i];
+        }
+        ctx->ffc_captured++;
+
+        if (ctx->ffc_captured >= FFC_CAPTURE_FRAMES) {
+            xEventGroupSetBits(ctx->events, EV_FFC_OPEN);
+        }
+        /* 采参考期间不刷新屏，避免快门关闭的黑帧闪一下 */
+        return;
+    }
+
+    /* FFC 完成后用「减法 + 加回均值」校正：
+     *   corr = raw - ref + mean(ref)
+     * 这一式子与官方 PC 端 magcam.py get_frame() 完全一致：
+     *   corr = raw.astype(int32) - ref.astype(int32); return corr + int(ref.mean())
+     * 减去 ref 是去掉每像素固定偏差（列固定图案噪声），
+     * 加回 mean(ref) 是保持整体量级不变——少了这一步就会全 0 变黑屏。 */
+    const uint16_t *disp_src = s_raw_frame;
+    if (ctx->ffc_done) {
+        int32_t ref_mean = (int32_t)s_ffc_ref_mean;
+        for (int i = 0; i < IMG_PIXELS; i++) {
+            int32_t v = (int32_t)s_raw_frame[i] - (int32_t)s_ffc_ref[i] + ref_mean;
+            if (v < 0) v = 0;
+            if (v > 65535) v = 65535;
+            s_corr_frame[i] = (uint16_t)v;
+        }
+        disp_src = s_corr_frame;
+    }
+
+    /* 持续上屏：每 DISPLAY_EVERY_N_FRAMES 帧刷新一次。
+       统一走 1%~99% 百分位拉伸（与 PC 端 auto_range 一致），避免坏点撑爆量程。 */
+    if ((ctx->frame_count % DISPLAY_EVERY_N_FRAMES) == 0) {
+        stage4_1_display_frame(disp_src);
+    }
+
+    /* 开机自动 FFC：首帧上屏、预热若干帧后触发一次 */
+    if (!ctx->ffc_initial_done && ctx->frame_count >= FFC_WARMUP_FRAMES &&
+        ctx->ffc_phase == FFC_IDLE && ctx->dev_hdl != NULL) {
+        ESP_LOGI(TAG, "开机 FFC：预热 %u 帧后触发", FFC_WARMUP_FRAMES);
+        ctx->ffc_initial_done = true;
+        xEventGroupSetBits(ctx->events, EV_FFC_CLOSE);
+    }
+
+    if (ctx->ffc_done && ctx->ffc_phase == FFC_IDLE) {
+        TickType_t now = xTaskGetTickCount();
+        if ((now - ctx->last_ffc_tick) >= pdMS_TO_TICKS(FFC_INTERVAL_MS)) {
+            xEventGroupSetBits(ctx->events, EV_FFC_CLOSE);
+            ctx->last_ffc_tick = now;
+        }
+    }
+
+    ctx->fps_frames++;
+    if (ctx->fps_frames >= 30) {
+        TickType_t now = xTaskGetTickCount();
+        uint32_t elapsed_ms = (uint32_t)((now - ctx->fps_tick) * portTICK_PERIOD_MS);
+        uint32_t fps = elapsed_ms > 0 ? (30000U / elapsed_ms) : 0;
+        ESP_LOGI(TAG, "frame=%" PRIu32 " dev_frame=%" PRIu32
+                 " period=%u fps≈%" PRIu32,
+                 ctx->frame_count, dev_frame_id, FRAME_PERIOD, fps);
+        ctx->fps_tick = now;
+        ctx->fps_frames = 0;
+    }
+}
+
+static void stage4_1_feed_stream(stage4_1_ctx_t *ctx, const uint8_t *data, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        uint8_t b = data[i];
+
+        if (!ctx->in_frame) {
+            ctx->magic_shift = (ctx->magic_shift << 8) | b;
+            if (ctx->magic_shift == 0x1BB1B11BU) {
+                ctx->frame_buf[0] = FRAME_MAGIC_B0;
+                ctx->frame_buf[1] = FRAME_MAGIC_B1;
+                ctx->frame_buf[2] = FRAME_MAGIC_B2;
+                ctx->frame_buf[3] = FRAME_MAGIC_B3;
+                ctx->frame_len = 4;
+                ctx->in_frame = true;
+                ctx->magic_shift = 0;
+            }
+            continue;
+        }
+
+        ctx->frame_buf[ctx->frame_len++] = b;
+
+        if (ctx->frame_len >= FRAME_PERIOD) {
+            const uint8_t *tail = ctx->frame_buf + HDR_LEN + PAYLOAD_BYTES;
+            bool tail_ok = (tail[0] == TAIL_MAGIC_B0 &&
+                            tail[1] == TAIL_MAGIC_B1 &&
+                            tail[2] == TAIL_MAGIC_B2 &&
+                            tail[3] == TAIL_MAGIC_B3);
+
+            if (tail_ok) {
+                stage4_1_on_frame(ctx);
+            } else {
+                static uint32_t bad_frames = 0;
+                bad_frames++;
+                if (bad_frames <= 5 || (bad_frames % 100) == 0) {
+                    ESP_LOGW(TAG, "丢弃一帧：帧尾 magic 不匹配 (0x%02X %02X %02X %02X)，累计 %" PRIu32,
+                             tail[0], tail[1], tail[2], tail[3], bad_frames);
+                }
+            }
+
+            ctx->in_frame = false;
+            ctx->frame_len = 0;
+            ctx->magic_shift = 0;
+        }
+    }
+}
+
+/* ---------------- 图像流任务 ---------------- */
+
+static void stage4_1_stream_task(void *arg)
+{
+    stage4_1_ctx_t *ctx = (stage4_1_ctx_t *)arg;
+    usb_transfer_t *transfer = NULL;
+    esp_err_t err;
+
+    err = usb_host_transfer_alloc(STREAM_CHUNK, 0, &transfer);
+    if (err != ESP_OK || transfer == NULL) {
+        ESP_LOGE(TAG, "分配 EP 0x81 transfer 失败: %s", esp_err_to_name(err));
+        return;
+    }
+
+    transfer->device_handle = ctx->dev_hdl;
+    transfer->bEndpointAddress = EP_IMG_IN;
+    transfer->num_bytes = STREAM_CHUNK;
+    transfer->actual_num_bytes = 0;
+    transfer->timeout_ms = 0;
+
+    ctx->stream_result.sem = ctx->stream_done;
+    ESP_LOGI(TAG, "EP 0x81 持续排空任务已启动");
+
+    while (!ctx->stream_stop) {
+        transfer->num_bytes = STREAM_CHUNK;
+        transfer->actual_num_bytes = 0;
+
+        err = stage4_1_submit_and_wait(transfer, &ctx->stream_result);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "EP 0x81 传输失败，停止取流: %s", esp_err_to_name(err));
+            break;
+        }
+
+        if (ctx->stream_result.actual_num_bytes > 0) {
+            stage4_1_feed_stream(ctx, transfer->data_buffer,
+                               (size_t)ctx->stream_result.actual_num_bytes);
+        }
+    }
+
+    usb_host_transfer_free(transfer);
+    ctx->stream_stop = true;
+}
+
+/* ---------------- USB Host 事件与命令任务 ---------------- */
+
+static void stage4_1_host_lib_task(void *arg)
+{
+    uint32_t event_flags = 0;
+
+    (void)arg;
+    while (1) {
+        esp_err_t err = usb_host_lib_handle_events(portMAX_DELAY, &event_flags);
+        if (err != ESP_OK && err != ESP_ERR_TIMEOUT) {
+            ESP_LOGW(TAG, "usb_host_lib_handle_events: %s", esp_err_to_name(err));
+        }
+    }
+}
+
+static void stage4_1_client_event_cb(const usb_host_client_event_msg_t *event_msg, void *arg)
+{
+    stage4_1_ctx_t *ctx = (stage4_1_ctx_t *)arg;
+
+    switch (event_msg->event) {
+    case USB_HOST_CLIENT_EVENT_NEW_DEV:
+        ctx->pending_addr = event_msg->new_dev.address;
+        ESP_LOGI(TAG, "发现新 USB 设备，地址 = %u", ctx->pending_addr);
+        xEventGroupSetBits(ctx->events, EV_NEW_DEV);
+        break;
+
+    case USB_HOST_CLIENT_EVENT_DEV_GONE:
+        ESP_LOGW(TAG, "设备断开");
+        if (ctx->dev_hdl == event_msg->dev_gone.dev_hdl) {
+            xEventGroupSetBits(ctx->events, EV_DEV_GONE);
+        }
+        break;
+
+    default:
+        break;
+    }
+}
+
+static void stage4_1_client_events_task(void *arg)
+{
+    (void)arg;
+
+    while (1) {
+        esp_err_t err = usb_host_client_handle_events(s_ctx.client_hdl, portMAX_DELAY);
+        if (err != ESP_OK && err != ESP_ERR_TIMEOUT) {
+            ESP_LOGW(TAG, "usb_host_client_handle_events: %s", esp_err_to_name(err));
+        }
+    }
+}
+
+/* ---------------- 设备探测与流启动 ---------------- */
+
+static bool stage4_1_endpoints_exist(const usb_config_desc_t *config_desc)
+{
+    int offset = 0;
+    const usb_ep_desc_t *ep;
+
+    ep = usb_parse_endpoint_descriptor_by_address(config_desc, 0, 0,
+                                                  EP_CMD_OUT, &offset);
+    if (ep == NULL) {
+        ESP_LOGE(TAG, "配置描述符里找不到 EP 0x%02X", EP_CMD_OUT);
+        return false;
+    }
+
+    offset = 0;
+    ep = usb_parse_endpoint_descriptor_by_address(config_desc, 0, 0,
+                                                  EP_CMD_IN, &offset);
+    if (ep == NULL) {
+        ESP_LOGE(TAG, "配置描述符里找不到 EP 0x%02X", EP_CMD_IN);
+        return false;
+    }
+
+    offset = 0;
+    ep = usb_parse_endpoint_descriptor_by_address(config_desc, 0, 0,
+                                                  EP_IMG_IN, &offset);
+    if (ep == NULL) {
+        ESP_LOGE(TAG, "配置描述符里找不到 EP 0x%02X", EP_IMG_IN);
+        return false;
+    }
+
+    return true;
+}
+
+static void stage4_1_close_device(stage4_1_ctx_t *ctx, usb_device_handle_t *dev_hdl,
+                                bool claimed)
+{
+    ctx->stream_stop = true;
+
+    if (claimed && *dev_hdl != NULL) {
+        usb_host_interface_release(ctx->client_hdl, *dev_hdl, 0);
+    }
+    if (*dev_hdl != NULL) {
+        usb_host_device_close(ctx->client_hdl, *dev_hdl);
+        *dev_hdl = NULL;
+    }
+    ctx->dev_hdl = NULL;
+}
+
+static void stage4_1_probe_device(stage4_1_ctx_t *ctx, uint8_t dev_addr)
+{
+    usb_device_handle_t dev_hdl = NULL;
+    const usb_device_desc_t *dev_desc = NULL;
+    const usb_config_desc_t *config_desc = NULL;
+    usb_device_info_t dev_info;
+    bool claimed = false;
+    uint8_t resp[PARAM1_RESPONSE_BYTES];
+    size_t resp_len = 0;
+    esp_err_t err;
+
+    err = usb_host_device_open(ctx->client_hdl, dev_addr, &dev_hdl);
+    if (err != ESP_OK || dev_hdl == NULL) {
+        ESP_LOGE(TAG, "打开设备失败: %s", esp_err_to_name(err));
+        return;
+    }
+
+    err = usb_host_get_device_descriptor(dev_hdl, &dev_desc);
+    if (err != ESP_OK || dev_desc == NULL) {
+        stage4_1_close_device(ctx, &dev_hdl, false);
+        return;
+    }
+
+    ESP_LOGI(TAG, "USB 设备: VID=0x%04X PID=0x%04X class=0x%02X/0x%02X/0x%02X",
+             dev_desc->idVendor, dev_desc->idProduct,
+             dev_desc->bDeviceClass, dev_desc->bDeviceSubClass,
+             dev_desc->bDeviceProtocol);
+
+    if (!stage4_1_is_mag160(dev_desc)) {
+        ESP_LOGW(TAG, "不是 MAG160Core，忽略");
+        stage4_1_close_device(ctx, &dev_hdl, false);
+        return;
+    }
+
+    ESP_LOGI(TAG, "MAG160Core 匹配成功");
+
+    if (usb_host_device_info(dev_hdl, &dev_info) == ESP_OK) {
+        ESP_LOGI(TAG, "USB speed=%s", stage4_1_speed_name(dev_info.speed));
+    }
+
+    err = usb_host_get_active_config_descriptor(dev_hdl, &config_desc);
+    if (err != ESP_OK || config_desc == NULL) {
+        stage4_1_close_device(ctx, &dev_hdl, false);
+        return;
+    }
+
+    if (!stage4_1_endpoints_exist(config_desc)) {
+        stage4_1_close_device(ctx, &dev_hdl, false);
+        return;
+    }
+
+    err = usb_host_interface_claim(ctx->client_hdl, dev_hdl, 0, 0);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "claim interface 0 失败: %s", esp_err_to_name(err));
+        stage4_1_close_device(ctx, &dev_hdl, false);
+        return;
+    }
+    claimed = true;
+    ctx->dev_hdl = dev_hdl;
+
+    /* 先停掉可能存在的旧流 */
+    memset(resp, 0, sizeof(resp));
+    resp_len = 0;
+    err = stage4_1_cmd(ctx, CMD_STOP_XFER, 0, true, resp, sizeof(resp), &resp_len);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "StopTransferImg 失败: %s", esp_err_to_name(err));
+    }
+
+    /* 读参数，确认 160×120 */
+    bool got_param = false;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t fps = 0;
+
+    for (int attempt = 1; attempt <= PARAM1_RETRY_TIMES; attempt++) {
+        memset(resp, 0, sizeof(resp));
+        resp_len = 0;
+        err = stage4_1_cmd(ctx, CMD_GET_PARAM1, 0, false,
+                         resp, sizeof(resp), &resp_len);
+        if (err == ESP_OK && resp_len >= 32 &&
+            stage4_1_read_le32(resp) == ACK_GET_PARAM1) {
+            width = stage4_1_read_le32(resp + 20);
+            height = stage4_1_read_le32(resp + 24);
+            fps = stage4_1_read_le32(resp + 28);
+            got_param = true;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(PARAM1_RETRY_DELAY_MS));
+    }
+
+    if (!got_param || width != IMG_W || height != IMG_H) {
+        ESP_LOGE(TAG, "GetParameter1 失败或分辨率不是 160×120: W=%" PRIu32
+                 " H=%" PRIu32, width, height);
+        stage4_1_close_device(ctx, &dev_hdl, claimed);
+        return;
+    }
+
+    ESP_LOGI(TAG, "摄像头参数: W=%" PRIu32 " H=%" PRIu32 " fps=%" PRIu32,
+             width, height, fps);
+
+    /* 初始化屏幕，先清成黑色，后面只在 160×120 区域刷新 */
+    ili9341_init();
+    ili9341_fill_screen(0x0000);
+    /* 在上方空白区画出当前模式名（阶段 4.1 固定「铁红」） */
+    stage4_1_draw_mode_text(s_pal_mode);
+    ESP_LOGI(TAG, "ILI9341 已清屏并显示模式名，图像区 %dx%d @ (%d,%d)",
+             DISP_W, DISP_H, LCD_IMG_X0, LCD_IMG_Y0);
+
+    /* 必须先启动 EP 0x81 排空任务，再发 StartTransferImg */
+    ctx->stream_stop = false;
+    ctx->frame_count = 0;
+    ctx->fps_tick = xTaskGetTickCount();
+    ctx->fps_frames = 0;
+    ctx->ffc_phase = FFC_IDLE;
+    ctx->ffc_captured = 0;
+    ctx->ffc_done = false;
+    ctx->ffc_initial_done = false;
+    ctx->first_frame_shown = false;
+    ctx->last_ffc_tick = xTaskGetTickCount();
+    ctx->in_frame = false;
+    ctx->frame_len = 0;
+    ctx->magic_shift = 0;
+
+    xTaskCreate(stage4_1_stream_task, "img_stream", 6144, ctx, 5, NULL);
+    vTaskDelay(pdMS_TO_TICKS(20));
+
+    memset(resp, 0, sizeof(resp));
+    resp_len = 0;
+    err = stage4_1_cmd(ctx, CMD_START_XFER, 0, true, resp, sizeof(resp), &resp_len);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "StartTransferImg 失败: %s", esp_err_to_name(err));
+        stage4_1_close_device(ctx, &dev_hdl, claimed);
+        return;
+    }
+
+    ESP_LOGI(TAG, "图像流已启动，等待第一帧...");
+}
+
+/* ---------------- 主客户端任务 ---------------- */
+
+static void stage4_1_client_task(void *arg)
+{
+    (void)arg;
+
+    memset(&s_ctx, 0, sizeof(s_ctx));
+    memset(s_ffc_sum, 0, sizeof(s_ffc_sum));
+
+    s_ctx.events = xEventGroupCreate();
+    s_ctx.cmd_done = xSemaphoreCreateBinary();
+    s_ctx.stream_done = xSemaphoreCreateBinary();
+    if (s_ctx.events == NULL || s_ctx.cmd_done == NULL || s_ctx.stream_done == NULL) {
+        ESP_LOGE(TAG, "创建同步对象失败");
+        vTaskDelete(NULL);
+        return;
+    }
+
+    s_ctx.cmd_result.sem = s_ctx.cmd_done;
+
+    stage4_1_init_palette();
+
+    usb_host_config_t host_config;
+    memset(&host_config, 0, sizeof(host_config));
+    host_config.skip_phy_setup = false;
+    host_config.root_port_unpowered = false;
+    host_config.intr_flags = ESP_INTR_FLAG_LOWMED;
+    host_config.peripheral_map = 0;
+
+    esp_err_t err = usb_host_install(&host_config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "usb_host_install 失败: %s", esp_err_to_name(err));
+        vTaskDelete(NULL);
+        return;
+    }
+
+    xTaskCreate(stage4_1_host_lib_task, "usb_host_daemon", 4096, NULL, 5, NULL);
+
+    usb_host_client_config_t client_config;
+    memset(&client_config, 0, sizeof(client_config));
+    client_config.is_synchronous = false;
+    client_config.max_num_event_msg = 8;
+    client_config.async.client_event_callback = stage4_1_client_event_cb;
+    client_config.async.callback_arg = &s_ctx;
+
+    err = usb_host_client_register(&client_config, &s_ctx.client_hdl);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "usb_host_client_register 失败: %s", esp_err_to_name(err));
+        vTaskDelete(NULL);
+        return;
+    }
+
+    xTaskCreate(stage4_1_client_events_task, "usb_client_events", 4096, NULL, 5, NULL);
+    ESP_LOGI(TAG, "USB Host 已就绪，等待摄像头接入 Type-A 口...");
+
+    while (1) {
+        EventBits_t bits = xEventGroupWaitBits(
+            s_ctx.events,
+            EV_NEW_DEV | EV_DEV_GONE | EV_FFC_CLOSE | EV_FFC_OPEN,
+            pdTRUE,
+            pdFALSE,
+            portMAX_DELAY);
+
+        if (bits & EV_DEV_GONE) {
+            ESP_LOGW(TAG, "摄像头断开，停止取流");
+            usb_device_handle_t dead_hdl = s_ctx.dev_hdl;
+            if (dead_hdl != NULL) {
+                usb_host_interface_release(s_ctx.client_hdl, dead_hdl, 0);
+                usb_host_device_close(s_ctx.client_hdl, dead_hdl);
+            }
+            s_ctx.dev_hdl = NULL;
+            s_ctx.stream_stop = true;
+        }
+
+        if (bits & EV_NEW_DEV) {
+            stage4_1_probe_device(&s_ctx, s_ctx.pending_addr);
+        }
+
+        if ((bits & EV_FFC_CLOSE) && s_ctx.dev_hdl != NULL &&
+            s_ctx.ffc_phase == FFC_IDLE) {
+            uint8_t resp[PARAM1_RESPONSE_BYTES];
+            size_t resp_len = 0;
+
+            ESP_LOGI(TAG, "FFC：关闭快门，等待稳定...");
+            err = stage4_1_cmd(&s_ctx, CMD_SET_SHUTTER, 0, false,
+                             resp, sizeof(resp), &resp_len);
+            if (err == ESP_OK) {
+                /* 官方 PC 端 trigger_ffc(settle=0.4)：关快门后等 0.4 秒，
+                 * 让快门机械动作到位、传感器输出稳定，再开始采参考帧。
+                 * 少了这个等待会采到过渡帧，参考值虚高，校正后全黑。 */
+                vTaskDelay(pdMS_TO_TICKS(400));
+                memset(s_ffc_sum, 0, sizeof(s_ffc_sum));
+                s_ctx.ffc_captured = 0;
+                s_ctx.ffc_phase = FFC_CAPTURING;
+                ESP_LOGI(TAG, "FFC：快门已关，开始采集 %d 帧参考", FFC_CAPTURE_FRAMES);
+            } else {
+                ESP_LOGE(TAG, "FFC 关快门失败: %s", esp_err_to_name(err));
+            }
+        }
+
+        if ((bits & EV_FFC_OPEN) && s_ctx.dev_hdl != NULL &&
+            s_ctx.ffc_phase == FFC_CAPTURING) {
+            uint8_t resp[PARAM1_RESPONSE_BYTES];
+            size_t resp_len = 0;
+
+            /* 先算参考帧和它的均值，再开快门 */
+            uint64_t sum = 0;
+            for (int i = 0; i < IMG_PIXELS; i++) {
+                s_ffc_ref[i] = (uint16_t)(s_ffc_sum[i] / FFC_CAPTURE_FRAMES);
+                sum += s_ffc_ref[i];
+            }
+            s_ffc_ref_mean = (uint32_t)(sum / IMG_PIXELS);
+
+            ESP_LOGI(TAG, "FFC：参考帧均值=%" PRIu32 "，打开快门...", s_ffc_ref_mean);
+            err = stage4_1_cmd(&s_ctx, CMD_SET_SHUTTER, 1, false,
+                             resp, sizeof(resp), &resp_len);
+            if (err == ESP_OK) {
+                vTaskDelay(pdMS_TO_TICKS(400));   /* 等快门完全打开再恢复正常显示 */
+                s_ctx.ffc_phase = FFC_IDLE;
+                s_ctx.ffc_done = true;
+                s_ctx.last_ffc_tick = xTaskGetTickCount();
+                ESP_LOGI(TAG, "FFC 完成，开始显示校正后画面");
+            } else {
+                ESP_LOGE(TAG, "FFC 开快门失败: %s", esp_err_to_name(err));
+                s_ctx.ffc_phase = FFC_IDLE;
+            }
+        }
+    }
+}
+
+void stage4_1_run(void)
+{
+    ESP_LOGI(TAG, "创建阶段 4 客户端任务");
+    BaseType_t ok = xTaskCreate(stage4_1_client_task, "stage4_1_client", 8192,
+                                NULL, 5, NULL);
+    if (ok != pdPASS) {
+        ESP_LOGE(TAG, "创建 stage4_1_client 任务失败");
+    }
+}
