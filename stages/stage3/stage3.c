@@ -408,18 +408,31 @@ static void stage3_on_frame(stage3_ctx_t *ctx)
     }
 
     if (ctx->ffc_done) {
+        uint16_t rmin = 0xFFFF, rmax = 0;
+        uint16_t cmin = 0xFFFF, cmax = 0;
         for (int i = 0; i < IMG_PIXELS; i++) {
             int32_t v = (int32_t)s_raw_frame[i] - (int32_t)s_ffc_ref[i];
             if (v < 0) v = 0;
             if (v > 65535) v = 65535;
             s_corr_frame[i] = (uint16_t)v;
+            if (s_raw_frame[i] < rmin) rmin = s_raw_frame[i];
+            if (s_raw_frame[i] > rmax) rmax = s_raw_frame[i];
+            if (s_corr_frame[i] < cmin) cmin = s_corr_frame[i];
+            if (s_corr_frame[i] > cmax) cmax = s_corr_frame[i];
+        }
+        if ((ctx->frame_count % 60) == 0) {
+            ESP_LOGI(TAG, "像素统计: raw=[%u,%u] corr=[%u,%u] ref0=%u",
+                     rmin, rmax, cmin, cmax, s_ffc_ref[IMG_PIXELS / 2]);
         }
     }
 
     /* 持续上屏：与 FFC 是否完成无关，每 DISPLAY_EVERY_N_FRAMES 帧刷新一次。
-       首帧已单独立即显示；这里保证后续画面真正动起来。 */
+       首帧已单独立即显示；这里保证后续画面真正动起来。
+       注意：阶段 3 显示 raw 原始帧。当前 FFC 减法算法尚不成熟
+       （关快门参考偏高，相减会全 0 导致黑屏），故 FFC 暂只采集数据、不参与显示。
+       阶段 4 会重新推导 FFC 校正算法后再切换。 */
     if ((ctx->frame_count % DISPLAY_EVERY_N_FRAMES) == 0) {
-        stage3_display_frame(ctx->ffc_done ? s_corr_frame : s_raw_frame);
+        stage3_display_frame(s_raw_frame);
     }
 
     /* 开机自动 FFC：首帧上屏、预热若干帧后触发一次 */
