@@ -1,0 +1,1978 @@
+/* ============================================================================
+ * 阶段 6：最高温 / 最低温实时显示（十字标记 + 彩色数字，0.1℃）
+ *
+ * 本阶段目标：
+ *   1. 沿用阶段 5 的取流 / FFC / 百分位拉伸 / 调色板 / 方向切换全部能力；
+ *   2. 每帧找出画面里最热和最冷的像素位置，在该处画十字标记；
+ *   3. 标记旁显示该点温度，精确到 0.1℃，数字跟着极值点移动；
+ *   4. 温度叠加了探测器温度（FPA）补偿，并预留 NVS 校准偏移。
+ *
+ * 测温链路（与 PC 端 MagViewerPC.py 一致，详见 使用手册.md 第 6 节）：
+ *   raw  → 查二维表 T(raw, fpa)  → 0.01℃  →  +校准偏移  → 0.1℃ 显示
+ *   表由原厂 libcoresdk.so（Unicorn 执行 ARM64）离线扫描生成，见 temp_lut.h
+ *
+ * 布局（沿用阶段 5）：
+ *   横屏（0°/180°） 源 160×120 → 240×180 @ (0,70)
+ *   竖屏（90°/270°）源 120×160 → 180×240 @ (30,40)
+ *
+ * 并发约定：按键任务只改标志位，SPI 全部由 img_stream 任务独占操作。
+ * ========================================================================== */
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+#include "esp_err.h"
+#include "esp_intr_alloc.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+
+#include "nvs.h"
+#include "nvs_flash.h"
+
+#include "driver/gpio.h"
+
+#include "usb/usb_host.h"
+#include "usb/usb_helpers.h"
+
+#include "ili9341.h"
+#include "stage6.h"
+#include "temp_lut.h"
+#include "temp_glyphs.h"
+
+static const char *TAG = "STAGE6";
+
+/* ---------------- 协议常量 ---------------- */
+
+#define MAG160_VID              0x833C
+#define MAG160_PID_1            0x0001
+#define MAG160_PID_2            0x0002
+
+#define EP_CMD_OUT              0x03
+#define EP_CMD_IN               0x82
+#define EP_IMG_IN               0x81
+
+#define CMD_GET_PARAM1          0x6BB6B66BU
+#define CMD_SET_SHUTTER         0x6BB6B672U
+#define CMD_START_XFER          0x6BB6B673U
+#define CMD_STOP_XFER           0x6BB6B674U
+
+#define ACK_GET_PARAM1          0x5BB5B55BU
+
+#define IMG_W                   160
+#define IMG_H                   120
+#define IMG_PIXELS              (IMG_W * IMG_H)
+#define HDR_LEN                 28
+#define TAIL_LEN                28
+#define PAYLOAD_BYTES           (IMG_W * IMG_H * 2)
+#define FRAME_PERIOD            (HDR_LEN + PAYLOAD_BYTES + TAIL_LEN)
+
+#define FRAME_MAGIC_B0          0x1B
+#define FRAME_MAGIC_B1          0xB1
+#define FRAME_MAGIC_B2          0xB1
+#define FRAME_MAGIC_B3          0x1B
+
+/* 0x1BB1B11C 按 little-endian 发线：1C B1 B1 1B */
+#define TAIL_MAGIC_B0           0x1C
+#define TAIL_MAGIC_B1           0xB1
+#define TAIL_MAGIC_B2           0xB1
+#define TAIL_MAGIC_B3           0x1B
+
+#define STREAM_CHUNK            4096      /* EP MPS=64 的整数倍 */
+#define COMMAND_PACKET_SIZE     8
+#define PARAM1_RESPONSE_BYTES   64
+
+#define PARAM1_RETRY_TIMES      6
+#define PARAM1_RETRY_DELAY_MS   150
+
+#define FFC_WARMUP_FRAMES       10
+#define FFC_CAPTURE_FRAMES      5
+#define FFC_INTERVAL_MS         30000
+
+/* 显示布局（方案 B：横向拉满，保持 4:3）
+ *   源图 160×120 → 放大到 240×180，x 满宽、y 居中
+ *   240×180 起点 (0, 70)，上下各留 70 像素黑边
+ *   上方空白区放模式文字
+ *
+ * 旋转 90° 后：源图变 120×160（纵向 3:4），同样按 1.5 倍放大到 180×240，
+ *   起点 (30, 40)，上方留 40px 放模式文字。
+ *
+ * 显示方向共 4 态循环（占满 0°/90°/180°/270° 四个正交方向）：
+ *   mode 0  原样      源 160×120 → 240×180 @ (0,70)   横屏
+ *   mode 1  顺时针 90° 源 120×160 → 180×240 @ (30,40)  竖屏
+ *   mode 2  旋转 180°  源 160×120 → 240×180 @ (0,70)   横屏
+ *   mode 3  逆时针 90° 源 120×160 → 180×240 @ (30,40)  竖屏
+ * 当前 mode 存 NVS，断电重启后恢复。 */
+#define DISP_W                  240
+#define DISP_H                  180
+#define LCD_IMG_X0              ((LCD_WIDTH - DISP_W) / 2)     /* = 0 */
+#define LCD_IMG_Y0              ((LCD_HEIGHT - DISP_H) / 2)    /* = 70 */
+
+/* 旋转 90°/270° 后的显示尺寸：源 120×160 × 1.5 = 180×240 */
+#define DISP_ROT_W              180
+#define DISP_ROT_H              240
+#define LCD_ROT_X0              ((LCD_WIDTH - DISP_ROT_W) / 2)  /* = 30 */
+#define LCD_ROT_Y0              ((LCD_HEIGHT - DISP_ROT_H) / 2) /* = 40 */
+
+#define DISPLAY_EVERY_N_FRAMES  3
+
+/* 上方空白区高度：正常 70，旋转后 40。24px 文字在其中居中 */
+#define GLYPH_W                 24
+#define GLYPH_H                 24
+
+/* ---------------- 事件位 ---------------- */
+
+#define EV_NEW_DEV              (1U << 0)
+#define EV_DEV_GONE             (1U << 1)
+#define EV_FFC_CLOSE            (1U << 2)
+#define EV_FFC_OPEN             (1U << 3)
+
+typedef enum {
+    FFC_IDLE = 0,
+    FFC_CAPTURING,
+} ffc_phase_t;
+
+typedef struct {
+    SemaphoreHandle_t sem;
+    usb_transfer_status_t status;
+    int actual_num_bytes;
+    bool completed;
+} stage6_xfer_result_t;
+
+typedef struct {
+    usb_host_client_handle_t client_hdl;
+    usb_device_handle_t dev_hdl;
+    uint8_t pending_addr;
+
+    EventGroupHandle_t events;
+
+    SemaphoreHandle_t cmd_done;
+    stage6_xfer_result_t cmd_result;
+
+    SemaphoreHandle_t stream_done;
+    stage6_xfer_result_t stream_result;
+
+    volatile bool stream_stop;
+    volatile ffc_phase_t ffc_phase;
+    volatile uint32_t ffc_captured;
+    volatile bool ffc_done;
+    volatile bool ffc_initial_done;
+    volatile bool first_frame_shown;
+    TickType_t last_ffc_tick;
+
+    uint32_t frame_count;
+    TickType_t fps_tick;
+    uint32_t fps_frames;
+
+    /* 帧同步状态机 */
+    volatile bool in_frame;
+    uint32_t magic_shift;
+    uint32_t frame_len;
+    uint8_t frame_buf[FRAME_PERIOD];
+} stage6_ctx_t;
+
+static stage6_ctx_t s_ctx;
+
+static uint16_t s_raw_frame[IMG_PIXELS];
+static uint16_t s_corr_frame[IMG_PIXELS];
+static uint32_t s_ffc_sum[IMG_PIXELS];
+static uint16_t s_ffc_ref[IMG_PIXELS];   /* 关快门参考帧（每像素固定偏差） */
+static uint32_t s_ffc_ref_mean;          /* 参考帧均值，FFC 减法后要加回，保持量级 */
+static uint8_t s_indices[IMG_PIXELS];
+static uint8_t s_view_indices[IMG_PIXELS];  /* 按当前显示方向变换后的索引图 */
+static uint16_t s_palette[256];
+
+/* ---------------- 测温状态 ---------------- */
+
+/* 探测器（FPA）温度原始值，取自帧尾 +8。测温曲线依赖它：每 +1000 counts，
+ * 同一 raw 算出的温度低约 0.89℃，所以必须逐帧更新。 */
+static volatile uint32_t s_fpa_raw = 27000;
+
+/* 校准偏移，单位 0.1℃。默认 0，可用 NVS 键 temp_off 覆盖（见手册 6.4）。 */
+static volatile int32_t s_temp_off_tenths;
+
+/* FFC 是否已完成过。开机头 1~2 秒快门还没采参考帧，此时画面里成片的边缘非均匀区
+ * 会把极值拽到角落（实测左上角读出 raw=20900 ≈ -3℃，右下 42000 ≈ 48℃），
+ * 和真实场景（20~25℃）差得离谱。所以校正完成前不显示温度标记，免得误导。 */
+static volatile bool s_temp_ready;
+
+/* 最近一次算出的极值，供日志和显示共用 */
+typedef struct {
+    int      x, y;          /* 帧坐标 0..159 / 0..119 */
+    int32_t  mc;            /* 温度，0.01℃ */
+    uint16_t raw;           /* 该点 3×3 均值后的 raw */
+    bool     valid;
+} temp_point_t;
+
+static temp_point_t s_pt_max;
+static temp_point_t s_pt_min;
+
+/* ---------------- 温度换算 ---------------- */
+
+/* 双线性查表：T(raw, fpa)，返回 0.01℃。
+ *
+ * 表是 121(raw) × 25(fpa) 的网格，由原厂 libcoresdk.so 离线扫描得到（temp_lut.h）。
+ * 两个方向都做了边界 clamp，超范围时取端点值而不是外推——外推会把误差放大成
+ * 几百度的荒谬读数（用旧的线性标定参数试过，raw 16000 会算出 2218℃）。
+ *
+ * 溢出校核：表值最大约 5330（53.30℃），×100(raw 权重) ×500(fpa 权重) ≈ 2.7e8，
+ * 远小于 int32 上限 2.1e9，安全。 */
+static int32_t stage6_temp_mc(uint16_t raw, uint32_t fpa)
+{
+    int32_t rx, fx;
+    int32_t ri, rf, fi, ff;
+    int32_t a, b, c, d, top, bot, num;
+    const int32_t den = TEMP_RAW_STEP * TEMP_FPA_STEP;
+
+    /* raw 方向 */
+    rx = (int32_t)raw - TEMP_RAW_MIN;
+    if (rx < 0) {
+        rx = 0;
+    }
+    if (rx > (TEMP_RAW_N - 1) * TEMP_RAW_STEP) {
+        rx = (TEMP_RAW_N - 1) * TEMP_RAW_STEP;
+    }
+    ri = rx / TEMP_RAW_STEP;
+    rf = rx % TEMP_RAW_STEP;
+    if (ri >= TEMP_RAW_N - 1) {
+        ri = TEMP_RAW_N - 2;
+        rf = TEMP_RAW_STEP;
+    }
+
+    /* fpa 方向 */
+    fx = (int32_t)fpa - TEMP_FPA_MIN;
+    if (fx < 0) {
+        fx = 0;
+    }
+    if (fx > (TEMP_FPA_N - 1) * TEMP_FPA_STEP) {
+        fx = (TEMP_FPA_N - 1) * TEMP_FPA_STEP;
+    }
+    fi = fx / TEMP_FPA_STEP;
+    ff = fx % TEMP_FPA_STEP;
+    if (fi >= TEMP_FPA_N - 1) {
+        fi = TEMP_FPA_N - 2;
+        ff = TEMP_FPA_STEP;
+    }
+
+    a = s_temp_lut[fi][ri];
+    b = s_temp_lut[fi][ri + 1];
+    c = s_temp_lut[fi + 1][ri];
+    d = s_temp_lut[fi + 1][ri + 1];
+
+    top = a * (TEMP_RAW_STEP - rf) + b * rf;
+    bot = c * (TEMP_RAW_STEP - rf) + d * rf;
+    num = top * (TEMP_FPA_STEP - ff) + bot * ff;
+
+    return (num >= 0) ? ((num + den / 2) / den) : -((-num + den / 2) / den);
+}
+
+/* 0.01℃ → 0.1℃（四舍五入，负值向绝对值大的方向取整），并叠加校准偏移 */
+static int32_t stage6_temp_tenths(int32_t mc)
+{
+    int32_t t = (mc >= 0) ? ((mc + 5) / 10) : -((-mc + 5) / 10);
+    return t + s_temp_off_tenths;
+}
+
+/* 找全帧最热/最冷点。
+ *
+ * 为什么用 3×3 块和而不是单像素极值：raw 里含坏点（个别像素 0 或 65535 附近），
+ * 单点极值会被坏点劫持，标记跑到一个根本不热的位置上。块和等于把 9 个像素平均，
+ * 坏点最多贡献 1/9 的权重，位置稳定得多；同时温度也用这 9 个点的均值去查表，
+ * 读数不会因为一个坏点跳几十度。
+ *
+ * 温度对 raw 单调递增（temp_lut 已核对），所以 raw 的极值点就是温度的极值点，
+ * 不需要整帧换算温度——只需对这两个点各查一次表，开销可忽略。 */
+static void stage6_find_extremes(const uint16_t *img, uint32_t fpa)
+{
+    uint32_t best_max = 0;
+    uint32_t best_min = 0xFFFFFFFFu;
+    int maxx = IMG_W / 2, maxy = IMG_H / 2;
+    int minx = IMG_W / 2, miny = IMG_H / 2;
+
+    /* 为什么要裁掉最外 6 圈：实测画面四角存在成片的非均匀区，
+     * 开机时左上角 (4,4) 会稳定读出 raw=13398（约 -3℃）、右下 (156,116) 读出 42575（约 48℃），
+     * 而真实场景只有 raw 29000~30300（20~25℃）。这些是探测器边缘的无效区，
+     * 不裁的话标记会永远钉在角落上，读数毫无意义。
+     *
+     * 为什么同时做孤立坏点过滤：块均值能压住单个坏点，但如果周围 8 个邻居也偏低就是成片区，
+     * 均值照样被拉走。这里再比一次"中心 vs 3×3 均值"，差距超过 600 counts（约 150℃）直接跳过。 */
+    const int MARGIN = 6;
+    const int DIFF_LIMIT = 600;
+
+    /* x/y 步长取 2：采样点从 19200 降到约 4300，CPU 开销降四倍，位置误差 2 个源像素
+     * （显示上是 3 个屏幕像素，肉眼看不出来）。这个函数每次刷新都跑，是帧率的主要瓶颈。 */
+    for (int y = MARGIN; y < IMG_H - MARGIN; y += 2) {
+        const uint16_t *r0 = img + (uint32_t)(y - 1) * IMG_W;
+        const uint16_t *r1 = img + (uint32_t)y * IMG_W;
+        const uint16_t *r2 = img + (uint32_t)(y + 1) * IMG_W;
+        for (int x = MARGIN; x < IMG_W - MARGIN; x += 2) {
+            uint32_t s = (uint32_t)r0[x - 1] + r0[x] + r0[x + 1]
+                       + (uint32_t)r1[x - 1] + r1[x] + r1[x + 1]
+                       + (uint32_t)r2[x - 1] + r2[x] + r2[x + 1];
+            uint32_t avg = s / 9u;
+            int32_t dif = (int32_t)r1[x] - (int32_t)avg;
+
+            if (dif < 0) {
+                dif = -dif;
+            }
+            if (dif > DIFF_LIMIT) {
+                continue;          /* 孤立坏点/尖峰，不参与极值 */
+            }
+
+            if (s > best_max) {
+                best_max = s;
+                maxx = x;
+                maxy = y;
+            }
+            if (s < best_min) {
+                best_min = s;
+                minx = x;
+                miny = y;
+            }
+        }
+    }
+
+    s_pt_max.x = maxx;
+    s_pt_max.y = maxy;
+    s_pt_max.raw = (uint16_t)(best_max / 9u);
+    s_pt_max.mc = stage6_temp_mc(s_pt_max.raw, fpa);
+    s_pt_max.valid = true;
+
+    s_pt_min.x = minx;
+    s_pt_min.y = miny;
+    s_pt_min.raw = (uint16_t)(best_min / 9u);
+    s_pt_min.mc = stage6_temp_mc(s_pt_min.raw, fpa);
+    s_pt_min.valid = true;
+}
+
+/* 把 0.1℃ 整数格式化成 "23.5" / "-3.2" / "0.0"，不含单位。
+ * 返回写入的字符数。 */
+static int stage6_fmt_temp(char *buf, int32_t tenths)
+{
+    int n = 0;
+    uint32_t a;
+    uint32_t ip, fp;
+
+    if (tenths < 0) {
+        buf[n++] = '-';
+        a = (uint32_t)(-tenths);
+    } else {
+        a = (uint32_t)tenths;
+    }
+    ip = a / 10u;
+    fp = a % 10u;
+
+    /* 整数部分：最多 3 位（表范围 -7.4~53.3℃，留余量） */
+    if (ip >= 100u) {
+        buf[n++] = (char)('0' + (ip / 100u) % 10u);
+    }
+    if (ip >= 10u) {
+        buf[n++] = (char)('0' + (ip / 10u) % 10u);
+    }
+    buf[n++] = (char)('0' + ip % 10u);
+    buf[n++] = '.';
+    buf[n++] = (char)('0' + fp);
+    buf[n] = '\0';
+    return n;
+}
+
+/* ---------------- 小工具 ---------------- */
+
+static const char *stage6_speed_name(usb_speed_t speed)
+{
+    switch (speed) {
+    case USB_SPEED_LOW:  return "LOW";
+    case USB_SPEED_FULL: return "FULL";
+    case USB_SPEED_HIGH: return "HIGH";
+    default:             return "UNKNOWN";
+    }
+}
+
+static const char *stage6_xfer_status_name(usb_transfer_status_t status)
+{
+    switch (status) {
+    case USB_TRANSFER_STATUS_COMPLETED: return "COMPLETED";
+    case USB_TRANSFER_STATUS_ERROR:     return "ERROR";
+    case USB_TRANSFER_STATUS_TIMED_OUT: return "TIMED_OUT";
+    case USB_TRANSFER_STATUS_CANCELED:  return "CANCELED";
+    case USB_TRANSFER_STATUS_STALL:     return "STALL";
+    case USB_TRANSFER_STATUS_OVERFLOW:  return "OVERFLOW";
+    case USB_TRANSFER_STATUS_SKIPPED:   return "SKIPPED";
+    case USB_TRANSFER_STATUS_NO_DEVICE: return "NO_DEVICE";
+    default:                            return "UNKNOWN";
+    }
+}
+
+static uint32_t stage6_read_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0]
+         | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16)
+         | ((uint32_t)p[3] << 24);
+}
+
+static bool stage6_is_mag160(const usb_device_desc_t *desc)
+{
+    return desc->idVendor == MAG160_VID &&
+           (desc->idProduct == MAG160_PID_1 || desc->idProduct == MAG160_PID_2);
+}
+
+/* 铁红（ironbow）256 级 RGB565 调色板
+ * 由 PC 端 viewer.py make_lut('ironbow') 的 6 个锚点线性插值生成：
+ *   (0,0,0) (40,0,90) (160,30,90) (230,90,30) (255,180,30) (255,255,220)
+ * 与官方 PC 端「铁红」显示一致。 */
+static const uint16_t s_ironbow_lut[256] = {
+    0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0001, 0x0001,
+    0x0001, 0x0001, 0x0001, 0x0002, 0x0802, 0x0802, 0x0802, 0x0802,
+    0x0802, 0x0803, 0x0803, 0x0803, 0x0803, 0x0803, 0x0803, 0x0804,
+    0x0804, 0x1004, 0x1004, 0x1004, 0x1005, 0x1005, 0x1005, 0x1005,
+    0x1005, 0x1005, 0x1006, 0x1006, 0x1006, 0x1006, 0x1806, 0x1806,
+    0x1807, 0x1807, 0x1807, 0x1807, 0x1807, 0x1808, 0x1808, 0x1808,
+    0x1808, 0x1808, 0x1808, 0x2009, 0x2009, 0x2009, 0x2009, 0x2009,
+    0x2009, 0x200A, 0x200A, 0x200A, 0x200A, 0x200A, 0x200B, 0x280B,
+    0x280B, 0x280B, 0x280B, 0x280B, 0x300B, 0x300B, 0x300B, 0x300B,
+    0x382B, 0x382B, 0x382B, 0x382B, 0x382B, 0x402B, 0x402B, 0x402B,
+    0x404B, 0x484B, 0x484B, 0x484B, 0x484B, 0x504B, 0x504B, 0x504B,
+    0x504B, 0x586B, 0x586B, 0x586B, 0x586B, 0x586B, 0x606B, 0x606B,
+    0x606B, 0x608B, 0x688B, 0x688B, 0x688B, 0x688B, 0x708B, 0x708B,
+    0x708B, 0x708B, 0x78AB, 0x78AB, 0x78AB, 0x78AB, 0x78AB, 0x80AB,
+    0x80AB, 0x80AB, 0x80CB, 0x88CB, 0x88CB, 0x88CB, 0x88CB, 0x90CB,
+    0x90CB, 0x90CB, 0x90CB, 0x98EB, 0x98EB, 0x98EB, 0x98EB, 0x98EB,
+    0xA0EB, 0xA10B, 0xA10A, 0xA10A, 0xA10A, 0xA12A, 0xA92A, 0xA92A,
+    0xA92A, 0xA94A, 0xA949, 0xA949, 0xB149, 0xB169, 0xB169, 0xB169,
+    0xB189, 0xB188, 0xB188, 0xB988, 0xB9A8, 0xB9A8, 0xB9A8, 0xB9A8,
+    0xB9C8, 0xC1C7, 0xC1C7, 0xC1C7, 0xC1E7, 0xC1E7, 0xC1E7, 0xC207,
+    0xCA06, 0xCA06, 0xCA06, 0xCA26, 0xCA26, 0xCA26, 0xD226, 0xD246,
+    0xD245, 0xD245, 0xD245, 0xD265, 0xDA65, 0xDA65, 0xDA85, 0xDA84,
+    0xDA84, 0xDA84, 0xDAA4, 0xE2A4, 0xE2A4, 0xE2A4, 0xE2C4, 0xE2C3,
+    0xE2C3, 0xE2E3, 0xE2E3, 0xEB03, 0xEB23, 0xEB23, 0xEB43, 0xEB43,
+    0xEB63, 0xEB63, 0xEB83, 0xEB83, 0xEBA3, 0xEBC3, 0xEBC3, 0xEBE3,
+    0xF3E3, 0xF403, 0xF403, 0xF423, 0xF423, 0xF443, 0xF443, 0xF463,
+    0xF483, 0xF483, 0xF4A3, 0xF4A3, 0xF4C3, 0xFCC3, 0xFCE3, 0xFCE3,
+    0xFD03, 0xFD23, 0xFD23, 0xFD43, 0xFD43, 0xFD63, 0xFD63, 0xFD83,
+    0xFD83, 0xFDA4, 0xFDC5, 0xFDC5, 0xFDE6, 0xFDE7, 0xFE08, 0xFE28,
+    0xFE29, 0xFE4A, 0xFE6B, 0xFE6C, 0xFE8C, 0xFE8D, 0xFEAE, 0xFECF,
+    0xFECF, 0xFEF0, 0xFEF1, 0xFF12, 0xFF33, 0xFF33, 0xFF54, 0xFF55,
+    0xFF76, 0xFF96, 0xFF97, 0xFFB8, 0xFFD9, 0xFFDA, 0xFFFA, 0xFFFB,
+};
+
+/* 彩虹 jet：蓝→青→黄→红（matplotlib.colormaps['jet']） */
+static const uint16_t s_rainbow_lut[256] = {
+    0x000F, 0x0010, 0x0011, 0x0011, 0x0012, 0x0012, 0x0013, 0x0013,
+    0x0014, 0x0015, 0x0015, 0x0016, 0x0016, 0x0017, 0x0017, 0x0018,
+    0x0019, 0x0019, 0x001A, 0x001A, 0x001B, 0x001B, 0x001C, 0x001D,
+    0x001D, 0x001E, 0x001E, 0x001F, 0x001F, 0x001F, 0x001F, 0x001F,
+    0x001F, 0x003F, 0x005F, 0x007F, 0x009F, 0x00BF, 0x00DF, 0x00FF,
+    0x011F, 0x013F, 0x015F, 0x017F, 0x019F, 0x01BF, 0x01DF, 0x01FF,
+    0x021F, 0x023F, 0x025F, 0x027F, 0x029F, 0x02BF, 0x02DF, 0x02FF,
+    0x031F, 0x033F, 0x035F, 0x037F, 0x039F, 0x03BF, 0x03DF, 0x03FF,
+    0x041F, 0x043F, 0x045F, 0x047F, 0x049F, 0x04BF, 0x04DF, 0x04FF,
+    0x051F, 0x053F, 0x055F, 0x057F, 0x059F, 0x05BF, 0x05DF, 0x05FF,
+    0x061F, 0x063F, 0x065F, 0x067F, 0x069F, 0x06BF, 0x06DF, 0x06FF,
+    0x071F, 0x073E, 0x075E, 0x077E, 0x0F9D, 0x0FBD, 0x0FDC, 0x17FC,
+    0x17FC, 0x1FFB, 0x1FFB, 0x1FFA, 0x27FA, 0x27FA, 0x2FF9, 0x2FF9,
+    0x2FF8, 0x37F8, 0x37F8, 0x3FF7, 0x3FF7, 0x3FF6, 0x47F6, 0x47F6,
+    0x4FF5, 0x4FF5, 0x4FF4, 0x57F4, 0x57F4, 0x5FF3, 0x5FF3, 0x5FF2,
+    0x67F2, 0x67F2, 0x6FF1, 0x6FF1, 0x77F0, 0x77F0, 0x77F0, 0x7FEF,
+    0x7FEF, 0x87EE, 0x87EE, 0x87EE, 0x8FED, 0x8FED, 0x97EC, 0x97EC,
+    0x97EB, 0x9FEB, 0x9FEB, 0xA7EA, 0xA7EA, 0xA7E9, 0xAFE9, 0xAFE9,
+    0xB7E8, 0xB7E8, 0xB7E7, 0xBFE7, 0xBFE7, 0xC7E6, 0xC7E6, 0xC7E5,
+    0xCFE5, 0xCFE5, 0xD7E4, 0xD7E4, 0xD7E3, 0xDFE3, 0xDFE3, 0xE7E2,
+    0xE7E2, 0xE7E1, 0xEFE1, 0xEFE1, 0xF7E0, 0xF7C0, 0xF7A0, 0xFF80,
+    0xFF60, 0xFF40, 0xFF20, 0xFF00, 0xFEE0, 0xFEC0, 0xFEA0, 0xFE80,
+    0xFE60, 0xFE40, 0xFE40, 0xFE20, 0xFE00, 0xFDE0, 0xFDC0, 0xFDA0,
+    0xFD80, 0xFD60, 0xFD40, 0xFD20, 0xFD00, 0xFCE0, 0xFCC0, 0xFCC0,
+    0xFCA0, 0xFC80, 0xFC60, 0xFC40, 0xFC20, 0xFC00, 0xFBE0, 0xFBC0,
+    0xFBA0, 0xFB80, 0xFB60, 0xFB40, 0xFB20, 0xFB20, 0xFB00, 0xFAE0,
+    0xFAC0, 0xFAA0, 0xFA80, 0xFA60, 0xFA40, 0xFA20, 0xFA00, 0xF9E0,
+    0xF9C0, 0xF9A0, 0xF9A0, 0xF980, 0xF960, 0xF940, 0xF920, 0xF900,
+    0xF8E0, 0xF8C0, 0xF8A0, 0xF880, 0xF860, 0xF040, 0xF020, 0xE800,
+    0xE800, 0xE000, 0xD800, 0xD800, 0xD000, 0xD000, 0xC800, 0xC800,
+    0xC000, 0xB800, 0xB800, 0xB000, 0xB000, 0xA800, 0xA800, 0xA000,
+    0x9800, 0x9800, 0x9000, 0x9000, 0x8800, 0x8800, 0x8000, 0x7800,
+};
+
+/* 白热 hot：黑→红→黄→白（matplotlib.colormaps['hot']） */
+static const uint16_t s_whitehot_lut[256] = {
+    0x0800, 0x0800, 0x0800, 0x1000, 0x1000, 0x1000, 0x1800, 0x1800,
+    0x1800, 0x2000, 0x2000, 0x2000, 0x2800, 0x2800, 0x2800, 0x3000,
+    0x3000, 0x3000, 0x3800, 0x3800, 0x3800, 0x4000, 0x4000, 0x4000,
+    0x4800, 0x4800, 0x4800, 0x5000, 0x5000, 0x5000, 0x5800, 0x5800,
+    0x5800, 0x6000, 0x6000, 0x6000, 0x6800, 0x6800, 0x6800, 0x7000,
+    0x7000, 0x7000, 0x7800, 0x7800, 0x7800, 0x8000, 0x8000, 0x8000,
+    0x8800, 0x8800, 0x8800, 0x9000, 0x9000, 0x9000, 0x9800, 0x9800,
+    0x9800, 0xA000, 0xA000, 0xA000, 0xA800, 0xA800, 0xA800, 0xA800,
+    0xB000, 0xB000, 0xB000, 0xB800, 0xB800, 0xB800, 0xC000, 0xC000,
+    0xC000, 0xC800, 0xC800, 0xC800, 0xD000, 0xD000, 0xD000, 0xD800,
+    0xD800, 0xD800, 0xE000, 0xE000, 0xE000, 0xE800, 0xE800, 0xE800,
+    0xF000, 0xF000, 0xF000, 0xF800, 0xF800, 0xF800, 0xF800, 0xF820,
+    0xF820, 0xF840, 0xF860, 0xF860, 0xF880, 0xF8A0, 0xF8A0, 0xF8C0,
+    0xF8E0, 0xF8E0, 0xF900, 0xF920, 0xF920, 0xF940, 0xF960, 0xF960,
+    0xF980, 0xF9A0, 0xF9A0, 0xF9C0, 0xF9E0, 0xF9E0, 0xFA00, 0xFA20,
+    0xFA20, 0xFA40, 0xFA40, 0xFA60, 0xFA80, 0xFA80, 0xFAA0, 0xFAC0,
+    0xFAC0, 0xFAE0, 0xFB00, 0xFB00, 0xFB20, 0xFB40, 0xFB40, 0xFB60,
+    0xFB80, 0xFB80, 0xFBA0, 0xFBC0, 0xFBC0, 0xFBE0, 0xFC00, 0xFC00,
+    0xFC20, 0xFC40, 0xFC40, 0xFC60, 0xFC80, 0xFC80, 0xFCA0, 0xFCA0,
+    0xFCC0, 0xFCE0, 0xFCE0, 0xFD00, 0xFD20, 0xFD20, 0xFD40, 0xFD60,
+    0xFD60, 0xFD80, 0xFDA0, 0xFDA0, 0xFDC0, 0xFDE0, 0xFDE0, 0xFE00,
+    0xFE20, 0xFE20, 0xFE40, 0xFE60, 0xFE60, 0xFE80, 0xFEA0, 0xFEA0,
+    0xFEC0, 0xFEE0, 0xFEE0, 0xFF00, 0xFF20, 0xFF20, 0xFF40, 0xFF40,
+    0xFF60, 0xFF80, 0xFF80, 0xFFA0, 0xFFC0, 0xFFC0, 0xFFE0, 0xFFE0,
+    0xFFE0, 0xFFE1, 0xFFE1, 0xFFE2, 0xFFE2, 0xFFE3, 0xFFE3, 0xFFE4,
+    0xFFE4, 0xFFE5, 0xFFE5, 0xFFE6, 0xFFE6, 0xFFE7, 0xFFE7, 0xFFE8,
+    0xFFE8, 0xFFE9, 0xFFE9, 0xFFEA, 0xFFEA, 0xFFEB, 0xFFEB, 0xFFEC,
+    0xFFEC, 0xFFED, 0xFFED, 0xFFEE, 0xFFEE, 0xFFEF, 0xFFEF, 0xFFF0,
+    0xFFF0, 0xFFF1, 0xFFF1, 0xFFF2, 0xFFF2, 0xFFF3, 0xFFF3, 0xFFF4,
+    0xFFF4, 0xFFF5, 0xFFF5, 0xFFF6, 0xFFF6, 0xFFF7, 0xFFF7, 0xFFF7,
+    0xFFF8, 0xFFF8, 0xFFF9, 0xFFF9, 0xFFFA, 0xFFFA, 0xFFFB, 0xFFFB,
+    0xFFFC, 0xFFFC, 0xFFFD, 0xFFFD, 0xFFFE, 0xFFFE, 0xFFFF, 0xFFFF,
+};
+
+/* ---------------- 模式文字（24x24 中文点阵） ---------------- */
+
+/* 24x24 中文点阵，SimHei 渲染，1bpp 行优先，每行 3 字节 / 每字 72 字节。
+ * 顺序：铁(0) 红(1) 彩(2) 虹(3) 白(4) 热(5)
+ * 阶段 5 只用「铁红」，彩虹/白热留给阶段 5 三按键切换复用。 */
+static const uint8_t s_mode_glyphs[6][72] = {
+    { /* 铁 */
+        0x00, 0x00, 0x00, 0x0C, 0x01, 0x80, 0x0C, 0x09, 0x80, 0x1C, 0x1D, 0x80,
+        0x1F, 0xD9, 0x80, 0x3F, 0xDF, 0xF8, 0x30, 0x1F, 0xF8, 0x60, 0x31, 0x80,
+        0x7F, 0xB1, 0x80, 0x3F, 0xA1, 0x80, 0x0C, 0x01, 0x80, 0x0C, 0x3F, 0xFC,
+        0x3F, 0xBF, 0xFC, 0x3F, 0x83, 0xC0, 0x0C, 0x03, 0xC0, 0x0C, 0x03, 0x60,
+        0x0C, 0x86, 0x60, 0x0D, 0xC6, 0x30, 0x0F, 0x8C, 0x38, 0x0E, 0x38, 0x1C,
+        0x0C, 0x70, 0x0E, 0x00, 0x60, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    },
+    { /* 红 */
+        0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x0E, 0x00, 0x00, 0x0C, 0x00, 0x00,
+        0x0C, 0x1F, 0xFE, 0x18, 0x1F, 0xFE, 0x38, 0xC0, 0xC0, 0x30, 0xC0, 0xC0,
+        0x61, 0x80, 0xC0, 0xFF, 0x80, 0xC0, 0xFF, 0x00, 0xC0, 0x06, 0x00, 0xC0,
+        0x0E, 0x00, 0xC0, 0x0C, 0x00, 0xC0, 0x18, 0x00, 0xC0, 0x7F, 0xC0, 0xC0,
+        0x7F, 0x80, 0xC0, 0x20, 0x00, 0xC0, 0x00, 0x00, 0xC0, 0x00, 0xE0, 0xC0,
+        0x0F, 0xE0, 0xC0, 0x7F, 0x3F, 0xFF, 0x70, 0x3F, 0xFF, 0x00, 0x00, 0x00,
+    },
+    { /* 彩 */
+        0x00, 0x00, 0x00, 0x00, 0x3C, 0x04, 0x3F, 0xFC, 0x0E, 0x3F, 0xC0, 0x1C,
+        0x01, 0x04, 0x38, 0x11, 0x8E, 0x70, 0x31, 0x8D, 0xE0, 0x19, 0x9D, 0xC0,
+        0x18, 0x98, 0x04, 0x08, 0x80, 0x0E, 0x01, 0x80, 0x1C, 0x01, 0xC0, 0x38,
+        0x3F, 0xFE, 0x70, 0x3F, 0xFF, 0xE0, 0x03, 0x81, 0xC0, 0x07, 0xF0, 0x06,
+        0x07, 0xF8, 0x0F, 0x0D, 0x9C, 0x1E, 0x1D, 0x8E, 0x3C, 0x39, 0x84, 0x70,
+        0x71, 0x81, 0xE0, 0x61, 0x83, 0xC0, 0x01, 0x83, 0x00, 0x00, 0x00, 0x00,
+    },
+    { /* 虹 */
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x02, 0x00, 0x00,
+        0x02, 0x0F, 0xFE, 0x02, 0x07, 0xFE, 0x3F, 0xE0, 0x60, 0x37, 0x60, 0x60,
+        0x32, 0x60, 0x60, 0x32, 0x60, 0x60, 0x32, 0x60, 0x60, 0x32, 0x60, 0x60,
+        0x32, 0x60, 0x60, 0x3F, 0xE0, 0x60, 0x3F, 0xE0, 0x60, 0x32, 0x20, 0x60,
+        0x32, 0x00, 0x60, 0x02, 0x60, 0x60, 0x02, 0x60, 0x60, 0x03, 0x60, 0x60,
+        0x7F, 0xF7, 0xFF, 0x7C, 0x3F, 0xFF, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00,
+    },
+    { /* 白 */
+        0x00, 0x00, 0x00, 0x00, 0x70, 0x00, 0x00, 0x60, 0x00, 0x00, 0x60, 0x00,
+        0x0F, 0xFF, 0xF0, 0x0F, 0xFF, 0xF8, 0x0C, 0x00, 0x18, 0x0C, 0x00, 0x18,
+        0x0C, 0x00, 0x18, 0x0C, 0x00, 0x18, 0x0C, 0x00, 0x18, 0x0F, 0xFF, 0xF8,
+        0x0F, 0xFF, 0xF8, 0x0C, 0x00, 0x18, 0x0C, 0x00, 0x18, 0x0C, 0x00, 0x18,
+        0x0C, 0x00, 0x18, 0x0C, 0x00, 0x18, 0x0C, 0x00, 0x38, 0x0F, 0xFF, 0xF8,
+        0x0C, 0x00, 0x38, 0x0C, 0x00, 0x18, 0x0C, 0x00, 0x18, 0x00, 0x00, 0x00,
+    },
+    { /* 热 */
+        0x04, 0x00, 0x00, 0x0C, 0x06, 0x00, 0x0C, 0x06, 0x00, 0x0C, 0x06, 0x00,
+        0x0C, 0x0F, 0xE0, 0x7F, 0xBF, 0xE0, 0x0E, 0x06, 0x60, 0x0C, 0x06, 0x60,
+        0x0C, 0x86, 0x60, 0x0F, 0xBE, 0x60, 0x7F, 0x1C, 0x60, 0x7C, 0x0E, 0x60,
+        0x0C, 0x1F, 0xE4, 0x0C, 0x19, 0xA6, 0x0C, 0x30, 0x3C, 0x3C, 0x70, 0x1C,
+        0x18, 0x60, 0x08, 0x00, 0x00, 0x10, 0x30, 0x04, 0x30, 0x31, 0x86, 0x18,
+        0x71, 0x86, 0x1C, 0x60, 0xC3, 0x0C, 0xC0, 0xC2, 0x0C, 0x00, 0x00, 0x00,
+    },
+};
+
+/* 当前调色板模式。阶段 5 支持三按键切换，默认铁红。 */
+typedef enum {
+    PAL_MODE_IRONBOW = 0,
+    PAL_MODE_RAINBOW,
+    PAL_MODE_WHITEHOT,
+} pal_mode_t;
+
+static volatile pal_mode_t s_pal_mode = PAL_MODE_IRONBOW;
+static volatile bool s_pal_dirty;     /* 切换后置位，显示任务下一帧重算调色板 */
+
+/* ---------------- 显示方向：0°/90°/180°/270° 四态循环 ---------------- */
+
+/* mode 与画面的对应关系见文件头的布局说明。
+ * 0/2 是横屏（240×180 @ (0,70)），1/3 是竖屏（180×240 @ (30,40)）。
+ * 当前值存 NVS，断电重启后恢复上次的位置。 */
+
+#define DISP_MODE_COUNT         4
+#define NVS_NAMESPACE           "mag160"
+#define NVS_KEY_DISP_MODE       "disp_mode"
+#define NVS_KEY_TEMP_OFF        "temp_off"   /* int16，单位 0.1℃ */
+
+static volatile uint8_t s_disp_mode;      /* 0..3 */
+static volatile bool    s_mode_dirty;     /* 变了，显示任务下一帧按新方向重排 */
+static bool             s_last_portrait;  /* 上一次是不是竖屏，用于判断要不要全清 */
+
+/* 当前 mode 是否为竖屏（90° / 270°） */
+static bool stage6_is_portrait_mode(uint8_t mode)
+{
+    return (mode == 1u) || (mode == 3u);
+}
+
+/* 当前布局上方空白带的高度，也就是图像起始 Y：横屏 70，竖屏 40 */
+static uint16_t stage6_top_bar_h(void)
+{
+    return stage6_is_portrait_mode(s_disp_mode) ? (uint16_t)LCD_ROT_Y0
+                                                : (uint16_t)LCD_IMG_Y0;
+}
+
+/* 24px 模式文字在这条空白带里垂直居中 */
+static uint16_t stage6_mode_text_y(void)
+{
+    return (uint16_t)((stage6_top_bar_h() - GLYPH_H) / 2u);
+}
+
+/* 方向名称，只用于串口日志 */
+static const char *stage6_mode_name(uint8_t mode)
+{
+    switch (mode) {
+    case 1:  return "顺时针 90°";
+    case 2:  return "旋转 180°";
+    case 3:  return "逆时针 90°";
+    case 0:
+    default: return "原样 0°";
+    }
+}
+
+/* 初始化 NVS：分区表里已有 0x9000/24KB 的 nvs 分区，直接用 */
+static void stage6_nvs_init(void)
+{
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        /* 分区满了或版本不匹配：擦掉重建。这里只存一个字节，擦除无副作用 */
+        ESP_LOGW(TAG, "NVS 需重建 (%s)，擦除中...", esp_err_to_name(err));
+        nvs_flash_erase();
+        err = nvs_flash_init();
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "NVS 初始化失败 (%s)，方向记忆功能不可用", esp_err_to_name(err));
+    }
+}
+
+/* 上电读取上次的显示方向 */
+static void stage6_load_disp_mode(void)
+{
+    nvs_handle_t h;
+    uint8_t v = 0;
+
+    s_disp_mode = 0;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
+        ESP_LOGI(TAG, "未找到已保存的显示方向，使用默认 0°");
+        return;
+    }
+    if (nvs_get_u8(h, NVS_KEY_DISP_MODE, &v) == ESP_OK && v < DISP_MODE_COUNT) {
+        s_disp_mode = v;
+        ESP_LOGI(TAG, "已恢复上次的显示方向: %s", stage6_mode_name(v));
+    } else {
+        ESP_LOGI(TAG, "未找到已保存的显示方向，使用默认 0°");
+    }
+    nvs_close(h);
+}
+
+/* 保存当前显示方向（按键时调用，一次写入 1 字节，磨损可忽略） */
+static void stage6_save_disp_mode(uint8_t mode)
+{
+    nvs_handle_t h;
+
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) {
+        ESP_LOGW(TAG, "打开 NVS 失败，方向未保存");
+        return;
+    }
+    if (nvs_set_u8(h, NVS_KEY_DISP_MODE, mode) == ESP_OK) {
+        nvs_commit(h);
+    } else {
+        ESP_LOGW(TAG, "写入 NVS 失败，方向未保存");
+    }
+    nvs_close(h);
+}
+
+/* ---------------- 温度校准偏移（NVS） ---------------- */
+
+/* 读校准偏移。键名 temp_off，类型 int16，单位 0.1℃。
+ * 默认 0（即沿用 PC/APK 口径）。用冰水或体温实测后把差值写进来即可整体校正，
+ * 不必重新烧固件——具体做法见 使用手册.md 第 6.4 节。 */
+static void stage6_load_temp_offset(void)
+{
+    nvs_handle_t h;
+    int16_t v = 0;
+
+    s_temp_off_tenths = 0;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
+        return;
+    }
+    if (nvs_get_i16(h, NVS_KEY_TEMP_OFF, &v) == ESP_OK) {
+        s_temp_off_tenths = (int32_t)v;
+        ESP_LOGI(TAG, "温度校准偏移 = %+" PRId16 " (0.1℃)，即 %+.1f℃",
+                 v, v / 10.0);
+    }
+    nvs_close(h);
+}
+
+/* 当前模式对应的 LUT 指针 */
+static const uint16_t *stage6_lut_for(pal_mode_t mode)
+{
+    switch (mode) {
+    case PAL_MODE_RAINBOW:  return s_rainbow_lut;
+    case PAL_MODE_WHITEHOT: return s_whitehot_lut;
+    case PAL_MODE_IRONBOW:
+    default:                return s_ironbow_lut;
+    }
+}
+
+static void stage6_init_palette(void)
+{
+    const uint16_t *lut = stage6_lut_for(s_pal_mode);
+    for (int i = 0; i < 256; i++) {
+        s_palette[i] = lut[i];
+    }
+}
+
+/* 每个模式对应两个字的字模下标 */
+static void stage6_mode_glyph_idx(pal_mode_t mode, int *g0, int *g1)
+{
+    switch (mode) {
+    case PAL_MODE_RAINBOW:  *g0 = 2; *g1 = 3; break;  /* 彩虹 */
+    case PAL_MODE_WHITEHOT: *g0 = 4; *g1 = 5; break;  /* 白热 */
+    case PAL_MODE_IRONBOW:
+    default:                *g0 = 0; *g1 = 1; break;  /* 铁红 */
+    }
+}
+
+/* 在上方空白区居中画出模式名（两个字）。
+ * 空白带高度随旋转状态变化（横屏 70 / 旋转后 40），这里按当前布局计算。 */
+static void stage6_draw_mode_text(pal_mode_t mode)
+{
+    int g0 = 0, g1 = 1;
+    uint16_t text_w = GLYPH_W * 2;
+    uint16_t x0 = (uint16_t)((LCD_WIDTH - text_w) / 2);
+    uint16_t bar_h = stage6_top_bar_h();
+    uint16_t text_y = stage6_mode_text_y();
+
+    stage6_mode_glyph_idx(mode, &g0, &g1);
+
+    /* 先铺一条黑底，清掉上一次的文字残影（也顺手盖住旧布局的图像上沿） */
+    ili9341_fill_rect(0, 0, LCD_WIDTH, bar_h, 0x0000);
+
+    /* 白字黑底 */
+    LCD_DrawBitmap1bpp(x0, text_y, GLYPH_W, GLYPH_H,
+                       s_mode_glyphs[g0], 0xFFFF, 0x0000);
+    LCD_DrawBitmap1bpp((uint16_t)(x0 + GLYPH_W), text_y, GLYPH_W, GLYPH_H,
+                       s_mode_glyphs[g1], 0xFFFF, 0x0000);
+}
+
+/* ---------------- 温度标记绘制 ---------------- */
+
+#define TEMP_MAX_COLOR  0xF800   /* 最高温：红 */
+#define TEMP_MIN_COLOR  0x07FF   /* 最低温：青 */
+#define CROSS_ARM       9        /* 十字臂长（像素） */
+#define CROSS_GAP       3        /* 中心留空半径，避免挡住最热点本身 */
+#define LABEL_PAD       12       /* 数字与十字的间距 */
+
+/* 当前显示方向下，图像区在屏幕上的矩形 */
+static void stage6_image_rect(uint16_t *x0, uint16_t *y0, uint16_t *w, uint16_t *h)
+{
+    if (stage6_is_portrait_mode(s_disp_mode)) {
+        *x0 = (uint16_t)LCD_ROT_X0;
+        *y0 = (uint16_t)LCD_ROT_Y0;
+        *w = DISP_ROT_W;
+        *h = DISP_ROT_H;
+    } else {
+        *x0 = (uint16_t)LCD_IMG_X0;
+        *y0 = (uint16_t)LCD_IMG_Y0;
+        *w = DISP_W;
+        *h = DISP_H;
+    }
+}
+
+/* 帧坐标 (fx, fy) → 屏幕坐标。
+ * 先做 X 轴镜像（与归一化时 dst[IMG_W-1-x] 一致），再套显示方向变换，最后放大 1.5 倍。
+ * 四种方向的公式必须和 stage6_display_frame() 里的 switch 严格对应，否则标记会跑偏。 */
+static void stage6_frame_to_screen(int fx, int fy, int *sx, int *sy)
+{
+    int ix = IMG_W - 1 - fx;          /* X 轴镜像 */
+    int iy = fy;
+    int dx, dy;
+    uint16_t x0, y0, w, h;
+
+    switch (s_disp_mode) {
+    case 1:  dx = IMG_H - 1 - iy; dy = ix;             break;  /* 顺时针 90° */
+    case 2:  dx = IMG_W - 1 - ix; dy = IMG_H - 1 - iy; break;  /* 180° */
+    case 3:  dx = iy;             dy = IMG_W - 1 - ix; break;  /* 逆时针 90° */
+    case 0:
+    default: dx = ix;             dy = iy;             break;  /* 原样 */
+    }
+
+    stage6_image_rect(&x0, &y0, &w, &h);
+    *sx = (int)x0 + (dx * 3) / 2;
+    *sy = (int)y0 + (dy * 3) / 2;
+}
+
+/* 温度串字符 → 字模索引 */
+static int stage6_glyph_index(char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    switch (c) {
+    case '.':            return TGLYPH_DOT;
+    case '-':            return TGLYPH_MINUS;
+    case (char)0xB0:     return TGLYPH_DEG;      /* ° */
+    case 'C':            return TGLYPH_C;
+    default:             return -1;
+    }
+}
+
+/* 画十字标记。
+ *
+ * 用两条 1px 线（横 + 竖）而不是四段臂：每次 fill_rect 都要重发一遍窗口命令，
+ * 而 spi_device_transmit 的固定开销约 200µs，四段臂要多花 6 次事务。
+ * 两条线在中心重叠，同色无所谓；1px 细线对最热点本身的遮挡可以忽略。
+ * 四条臂分别 clamp 到图像区内——越界画到黑边上会残留，因为下一帧只重刷图像区。 */
+static void stage6_draw_cross(int sx, int sy, uint16_t color,
+                              uint16_t x0, uint16_t y0, uint16_t w, uint16_t h)
+{
+    int xl = (int)x0, xr = (int)x0 + (int)w - 1;
+    int yt = (int)y0, yb = (int)y0 + (int)h - 1;
+    int l = sx - CROSS_ARM, r = sx + CROSS_ARM;
+    int t = sy - CROSS_ARM, b = sy + CROSS_ARM;
+
+    if (l < xl) l = xl;
+    if (r > xr) r = xr;
+    if (t < yt) t = yt;
+    if (b > yb) b = yb;
+
+    if (r >= l) {
+        ili9341_fill_rect((uint16_t)l, (uint16_t)sy, (uint16_t)(r - l + 1), 1, color);
+    }
+    if (b >= t) {
+        ili9341_fill_rect((uint16_t)sx, (uint16_t)t, 1, (uint16_t)(b - t + 1), color);
+    }
+}
+
+/* 在标记旁画温度数字，格式 "23.5°C"。
+ * 位置优先右上，越界自动翻到左侧/下方，并整体限制在图像区内（保证下一帧能被覆盖）。 */
+static void stage6_draw_temp_label(int sx, int sy, int32_t tenths, uint16_t color,
+                                   uint16_t x0, uint16_t y0, uint16_t w, uint16_t h,
+                                   int skip_if_near_x, int skip_if_near_y)
+{
+    char txt[12];
+    int n, i, tw, th, tx, ty;
+
+    n = stage6_fmt_temp(txt, tenths);
+    txt[n++] = (char)0xB0;
+    txt[n++] = 'C';
+    txt[n] = '\0';
+
+    tw = n * TGLYPH_W;
+    th = TGLYPH_H;
+
+    /* 避开另一个标记：两者靠太近时把数字往反方向推 */
+    tx = sx + LABEL_PAD;
+    ty = sy - LABEL_PAD - th;
+    if (skip_if_near_x >= 0 && skip_if_near_y >= 0) {
+        if (abs(tx - skip_if_near_x) < tw && abs(ty - skip_if_near_y) < th) {
+            ty = sy + LABEL_PAD;
+        }
+    }
+
+    if (tx + tw > (int)x0 + (int)w) {
+        tx = sx - LABEL_PAD - tw;          /* 右边放不下，翻到左边 */
+    }
+    if (tx < (int)x0) {
+        tx = (int)x0;
+    }
+    if (ty < (int)y0) {
+        ty = sy + LABEL_PAD;               /* 上面放不下，翻到下面 */
+    }
+    if (ty + th > (int)y0 + (int)h) {
+        ty = (int)y0 + (int)h - th;
+    }
+    if (ty < (int)y0) {
+        ty = (int)y0;
+    }
+
+    /* 不额外铺黑底：LCD_DrawGlyphRun 以 bg 色填满每个字符单元，
+     * 6 个字符连起来已等价于一块黑底。单独再 fill_rect 一次要多发 4KB SPI。 */
+
+    /* 一次开窗把整串数字发完（而不是逐字符调用），把 6 次窗口命令压成 1 次 */
+    {
+        uint8_t idx[TGLYPH_COUNT];
+        uint8_t cnt = 0;
+
+        for (i = 0; i < n && cnt < TGLYPH_COUNT; i++) {
+            int gi = stage6_glyph_index(txt[i]);
+            if (gi >= 0) {
+                idx[cnt++] = (uint8_t)gi;
+            }
+        }
+        if (cnt) {
+            LCD_DrawGlyphRun((uint16_t)tx, (uint16_t)ty, cnt,
+                             (const uint8_t *)s_temp_glyphs, TGLYPH_BYTES,
+                             idx, TGLYPH_W, TGLYPH_H, color, 0x0000);
+        }
+    }
+}
+
+/* 把最高/最低温完整画一遍（十字 + 数字） */
+static void stage6_draw_temp_overlay(void)
+{
+    uint16_t x0, y0, w, h;
+    int smx, smy, snx, sny;
+
+    if (!s_pt_max.valid || !s_pt_min.valid) {
+        return;
+    }
+    /* FFC 未完成时读数不可信，先不标 */
+    if (!s_temp_ready) {
+        return;
+    }
+
+    stage6_image_rect(&x0, &y0, &w, &h);
+    stage6_frame_to_screen(s_pt_max.x, s_pt_max.y, &smx, &smy);
+    stage6_frame_to_screen(s_pt_min.x, s_pt_min.y, &snx, &sny);
+
+    /* 两个极值几乎重合（画面均匀）时只标最高，否则数字会叠在一起 */
+    bool apart = (abs(smx - snx) > 34) || (abs(smy - sny) > 34);
+
+    stage6_draw_cross(smx, smy, TEMP_MAX_COLOR, x0, y0, w, h);
+    stage6_draw_temp_label(smx, smy, stage6_temp_tenths(s_pt_max.mc), TEMP_MAX_COLOR,
+                           x0, y0, w, h, apart ? snx : -1, apart ? sny : -1);
+
+    if (apart) {
+        stage6_draw_cross(snx, sny, TEMP_MIN_COLOR, x0, y0, w, h);
+        stage6_draw_temp_label(snx, sny, stage6_temp_tenths(s_pt_min.mc), TEMP_MIN_COLOR,
+                               x0, y0, w, h, smx, smy);
+    }
+
+    /* 极值诊断日志：每 150 次刷新打一条，方便核对读数是否跟随场景变化 */
+    {
+        static uint32_t ovl_logged;
+        if (ovl_logged < 10u || (ovl_logged % 150u) == 0u) {
+            char bmax[10], bmin[10];
+            ovl_logged++;
+            stage6_fmt_temp(bmax, stage6_temp_tenths(s_pt_max.mc));
+            stage6_fmt_temp(bmin, stage6_temp_tenths(s_pt_min.mc));
+            ESP_LOGI(TAG, "极值 max raw=%u → %s℃ @(%d,%d)   min raw=%u → %s℃ @(%d,%d)   fpa=%" PRIu32,
+                     s_pt_max.raw, bmax, s_pt_max.x, s_pt_max.y,
+                     s_pt_min.raw, bmin, s_pt_min.x, s_pt_min.y,
+                     s_fpa_raw);
+        }
+    }
+}
+
+/* ---------------- 四按键：三套调色板 + 旋转 90° ---------------- */
+
+/* 引脚选择说明（见 docs 阶段0 第 4.3 节）：
+ *   GPIO2  —— J2 针 7，原预留位，非 strapping、非 UART/Flash/LED
+ *   GPIO47 —— J2 针 13，纯 I/O
+ *   GPIO48 —— J2 针 14，纯 I/O，与 47 相邻便于接线
+ *   GPIO49 —— J2 针 11，纯 I/O，与 2/47/48 同排，接线不跨排
+ * 接法：GPIO ——按键—— GND，GPIO 内部上拉，按下读到低电平。
+ * 这样不需要外部电阻，最省事。 */
+#define KEY_GPIO_IRONBOW        2
+#define KEY_GPIO_RAINBOW        47
+#define KEY_GPIO_WHITEHOT       48
+#define KEY_GPIO_ROTATE         49
+#define KEY_COUNT               4
+#define KEY_POLL_MS             20      /* 轮询周期 */
+#define KEY_DEBOUNCE_CNT        3       /* 连续 3 次稳定 = 60ms 消抖 */
+
+typedef enum {
+    KEY_ACT_PALETTE = 0,   /* 切调色板，用 mode 字段 */
+    KEY_ACT_ROTATE,        /* 循环切换显示方向 0→1→2→3→0，忽略 mode 字段 */
+} key_action_t;
+
+typedef struct {
+    int          gpio;
+    key_action_t action;
+    pal_mode_t   mode;
+    const char  *name;
+} key_map_t;
+
+static const key_map_t s_keys[KEY_COUNT] = {
+    { KEY_GPIO_IRONBOW,  KEY_ACT_PALETTE, PAL_MODE_IRONBOW,  "铁红" },
+    { KEY_GPIO_RAINBOW,  KEY_ACT_PALETTE, PAL_MODE_RAINBOW,  "彩虹" },
+    { KEY_GPIO_WHITEHOT, KEY_ACT_PALETTE, PAL_MODE_WHITEHOT, "白热" },
+    { KEY_GPIO_ROTATE,   KEY_ACT_ROTATE,  PAL_MODE_IRONBOW,  "旋转" },
+};
+
+static void stage6_keys_init(void)
+{
+    gpio_config_t io;
+    memset(&io, 0, sizeof(io));
+    io.pin_bit_mask = (1ULL << KEY_GPIO_IRONBOW) |
+                      (1ULL << KEY_GPIO_RAINBOW) |
+                      (1ULL << KEY_GPIO_WHITEHOT) |
+                      (1ULL << KEY_GPIO_ROTATE);
+    io.mode = GPIO_MODE_INPUT;
+    io.pull_up_en = GPIO_PULLUP_ENABLE;
+    io.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    io.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&io);
+
+    ESP_LOGI(TAG, "按键已初始化: 铁红=GPIO%d 彩虹=GPIO%d 白热=GPIO%d 旋转=GPIO%d",
+             KEY_GPIO_IRONBOW, KEY_GPIO_RAINBOW,
+             KEY_GPIO_WHITEHOT, KEY_GPIO_ROTATE);
+}
+
+/* 按键任务：只改状态标志，不碰 SPI。
+ * 真正重算调色板 + 重画文字由显示任务在下一帧统一做，
+ * 避免按键任务和图像刷屏任务同时操作 SPI 导致画面撕裂。 */
+static void stage6_key_task(void *arg)
+{
+    int stable[KEY_COUNT];
+    int last[KEY_COUNT];
+    int cnt[KEY_COUNT];
+
+    (void)arg;
+
+    for (int i = 0; i < KEY_COUNT; i++) {
+        stable[i] = last[i] = gpio_get_level((gpio_num_t)s_keys[i].gpio);
+        cnt[i] = 0;
+    }
+
+    while (1) {
+        for (int i = 0; i < KEY_COUNT; i++) {
+            int lv = gpio_get_level((gpio_num_t)s_keys[i].gpio);
+
+            if (lv != last[i]) {
+                last[i] = lv;
+                cnt[i] = 0;
+            } else if (cnt[i] < KEY_DEBOUNCE_CNT) {
+                cnt[i]++;
+            } else if (lv != stable[i]) {
+                stable[i] = lv;
+                if (lv == 0) {              /* 按下 = 低电平 */
+                    if (s_keys[i].action == KEY_ACT_ROTATE) {
+                        /* 四态循环：0° → 顺时针 90° → 180° → 逆时针 90° → 0° */
+                        uint8_t m = (uint8_t)((s_disp_mode + 1u) % DISP_MODE_COUNT);
+                        s_disp_mode = m;
+                        s_mode_dirty = true;
+                        stage6_save_disp_mode(m);   /* 记住，断电重启后恢复 */
+                        ESP_LOGI(TAG, "按键按下 -> 显示方向: %s（已存入 NVS）",
+                                 stage6_mode_name(m));
+                    } else if (s_pal_mode != s_keys[i].mode) {
+                        s_pal_mode = s_keys[i].mode;
+                        s_pal_dirty = true;
+                        ESP_LOGI(TAG, "按键按下 -> 切换调色板: %s", s_keys[i].name);
+                    }
+                }
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(KEY_POLL_MS));
+    }
+}
+
+/* ---------------- USB transfer 封装 ---------------- */
+
+static void stage6_transfer_cb(usb_transfer_t *transfer)
+{
+    stage6_xfer_result_t *result = (stage6_xfer_result_t *)transfer->context;
+
+    result->status = transfer->status;
+    result->actual_num_bytes = transfer->actual_num_bytes;
+    result->completed = true;
+    if (result->sem != NULL) {
+        xSemaphoreGive(result->sem);
+    }
+}
+
+static esp_err_t stage6_submit_and_wait(usb_transfer_t *transfer,
+                                        stage6_xfer_result_t *result)
+{
+    esp_err_t err;
+    SemaphoreHandle_t sem = result->sem;
+
+    memset(result, 0, sizeof(*result));
+    result->sem = sem;
+    result->status = USB_TRANSFER_STATUS_ERROR;
+
+    if (result->sem != NULL) {
+        xSemaphoreTake(result->sem, 0);
+    }
+
+    transfer->context = result;
+    transfer->callback = stage6_transfer_cb;
+
+    err = usb_host_transfer_submit(transfer);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "提交 transfer 失败: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    if (result->sem != NULL) {
+        /* IDF usb_host 不支持 transfer timeout，这里等回调。 */
+        xSemaphoreTake(result->sem, portMAX_DELAY);
+    }
+
+    if (!result->completed) {
+        ESP_LOGE(TAG, "transfer 回调未标记完成");
+        return ESP_FAIL;
+    }
+    if (result->status != USB_TRANSFER_STATUS_COMPLETED) {
+        ESP_LOGE(TAG, "transfer 失败: %s (%d bytes)",
+                 stage6_xfer_status_name(result->status), result->actual_num_bytes);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+static esp_err_t stage6_bulk_out(stage6_ctx_t *ctx, uint8_t endpoint,
+                                 const uint8_t *data, size_t len)
+{
+    usb_transfer_t *transfer = NULL;
+    esp_err_t err = usb_host_transfer_alloc(COMMAND_PACKET_SIZE, 0, &transfer);
+    if (err != ESP_OK || transfer == NULL) {
+        ESP_LOGE(TAG, "分配 OUT transfer 失败: %s", esp_err_to_name(err));
+        return err == ESP_OK ? ESP_ERR_NO_MEM : err;
+    }
+
+    memset(transfer->data_buffer, 0, COMMAND_PACKET_SIZE);
+    memcpy(transfer->data_buffer, data, len);
+
+    transfer->device_handle = ctx->dev_hdl;
+    transfer->bEndpointAddress = endpoint;
+    transfer->num_bytes = (int)len;
+    transfer->actual_num_bytes = 0;
+    transfer->timeout_ms = 0;
+
+    err = stage6_submit_and_wait(transfer, &ctx->cmd_result);
+    usb_host_transfer_free(transfer);
+    return err;
+}
+
+static esp_err_t stage6_bulk_in(stage6_ctx_t *ctx, uint8_t endpoint,
+                                uint8_t *out_buf, size_t out_buf_size,
+                                size_t *actual_len)
+{
+    usb_transfer_t *transfer = NULL;
+    esp_err_t err = usb_host_transfer_alloc(out_buf_size, 0, &transfer);
+    if (err != ESP_OK || transfer == NULL) {
+        ESP_LOGE(TAG, "分配 IN transfer 失败: %s", esp_err_to_name(err));
+        return err == ESP_OK ? ESP_ERR_NO_MEM : err;
+    }
+
+    transfer->device_handle = ctx->dev_hdl;
+    transfer->bEndpointAddress = endpoint;
+    transfer->num_bytes = (int)out_buf_size;
+    transfer->actual_num_bytes = 0;
+    transfer->timeout_ms = 0;
+
+    err = stage6_submit_and_wait(transfer, &ctx->cmd_result);
+    if (err != ESP_OK) {
+        usb_host_transfer_free(transfer);
+        return err;
+    }
+
+    *actual_len = (size_t)ctx->cmd_result.actual_num_bytes;
+    if (*actual_len > out_buf_size) {
+        *actual_len = out_buf_size;
+    }
+    memcpy(out_buf, transfer->data_buffer, *actual_len);
+
+    usb_host_transfer_free(transfer);
+    return ESP_OK;
+}
+
+static esp_err_t stage6_cmd(stage6_ctx_t *ctx, uint32_t cmd, uint32_t param,
+                            bool cmd_only, uint8_t *resp, size_t resp_size,
+                            size_t *resp_len)
+{
+    uint8_t tx[COMMAND_PACKET_SIZE];
+    size_t tx_len = cmd_only ? 4 : COMMAND_PACKET_SIZE;
+
+    memset(tx, 0, sizeof(tx));
+    tx[0] = (uint8_t)(cmd & 0xFF);
+    tx[1] = (uint8_t)((cmd >> 8) & 0xFF);
+    tx[2] = (uint8_t)((cmd >> 16) & 0xFF);
+    tx[3] = (uint8_t)((cmd >> 24) & 0xFF);
+
+    if (!cmd_only) {
+        tx[4] = (uint8_t)(param & 0xFF);
+        tx[5] = (uint8_t)((param >> 8) & 0xFF);
+        tx[6] = (uint8_t)((param >> 16) & 0xFF);
+        tx[7] = (uint8_t)((param >> 24) & 0xFF);
+    }
+
+    esp_err_t err = stage6_bulk_out(ctx, EP_CMD_OUT, tx, tx_len);
+    if (err != ESP_OK) {
+        return err;
+    }
+    return stage6_bulk_in(ctx, EP_CMD_IN, resp, resp_size, resp_len);
+}
+
+/* ---------------- 帧处理与显示 ---------------- */
+
+/* 百分位直方图参数：
+ * 原始帧含坏点(0/65535)和严重列固定图案噪声，min/max 会被极端值撑爆，
+ * 导致真实温差只剩 1~2 个色阶、画面"有颜色没实物"。
+ * 官方 PC 端 viewer.py 用的是 np.percentile(f, 1) / np.percentile(f, 99)，
+ * 这里用 4096 桶直方图等效实现 1%~99% 裁剪。 */
+#define HIST_BUCKETS   4096
+#define HIST_SHIFT     4          /* 65536 / 4096 */
+
+static uint16_t s_hist[HIST_BUCKETS];
+
+static void stage6_display_frame(const uint16_t *pixels)
+{
+    uint32_t lo_count = (IMG_PIXELS * 1U) / 100U;     /* 1% 分位 */
+    uint32_t hi_count = (IMG_PIXELS * 99U) / 100U;    /* 99% 分位 */
+    uint32_t acc, lo_bin, hi_bin, lo, hi, span;
+
+    /* 按键改了显示状态：在本任务内统一处理。
+     * 放在这里而不是按键任务里，是因为本任务独占 SPI，不会和图像刷屏打架。
+     *  - 横竖布局切换：两种布局的图像区互不覆盖，必须整屏清一次；
+     *  - 同为横屏（0° ↔ 180°）：图像区相同，下一帧会完整覆盖，不用清屏；
+     *  - 调色板切换：只需重建 LUT + 重画上方文字条。 */
+    if (s_mode_dirty) {
+        bool now_portrait = stage6_is_portrait_mode(s_disp_mode);
+
+        s_mode_dirty = false;
+        if (now_portrait != s_last_portrait) {
+            /* 横屏 ↔ 竖屏：图像区不同，必须全清，否则旧布局边缘会残留 */
+            s_last_portrait = now_portrait;
+            stage6_init_palette();
+            s_pal_dirty = false;
+            ili9341_fill_screen(0x0000);
+            stage6_draw_mode_text(s_pal_mode);
+        }
+        /* 横屏内部的 0° ↔ 180° 不需要处理：下一帧整块覆盖即可 */
+    } else if (s_pal_dirty) {
+        s_pal_dirty = false;
+        stage6_init_palette();
+        stage6_draw_mode_text(s_pal_mode);
+    }
+
+    /* 1. 建直方图 */
+    memset(s_hist, 0, sizeof(s_hist));
+    for (int i = 0; i < IMG_PIXELS; i++) {
+        s_hist[pixels[i] >> HIST_SHIFT]++;
+    }
+
+    /* 2. 累加求 1% / 99% 所在桶 */
+    acc = 0;
+    lo_bin = 0;
+    for (int b = 0; b < HIST_BUCKETS; b++) {
+        acc += s_hist[b];
+        if (acc >= lo_count) { lo_bin = (uint32_t)b; break; }
+    }
+    acc = 0;
+    hi_bin = HIST_BUCKETS - 1;
+    for (int b = 0; b < HIST_BUCKETS; b++) {
+        acc += s_hist[b];
+        if (acc >= hi_count) { hi_bin = (uint32_t)b; break; }
+    }
+
+    /* 3. 还原成像素值区间 */
+    lo = lo_bin << HIST_SHIFT;
+    hi = (hi_bin << HIST_SHIFT) | ((1U << HIST_SHIFT) - 1U);
+    if (hi <= lo) {
+        hi = lo + 1;
+    }
+    span = hi - lo;
+
+    /* 4. 归一化到 0..255，同时做水平镜像。
+       摄像头输出的像素是 X 轴反向的（左右颠倒），这里在写入索引图时
+       把每行倒序存放，等价于左右翻转一次，显示出来就与实际场景同向。
+       （PC 端 viewer.py 的 mirror 选项做的就是同一件事。） */
+    for (int y = 0; y < IMG_H; y++) {
+        const uint16_t *row = pixels + (uint32_t)y * IMG_W;
+        uint8_t *dst = s_indices + (uint32_t)y * IMG_W;
+        for (int x = 0; x < IMG_W; x++) {
+            uint32_t v = row[x];
+            uint32_t idx;
+            if (v <= lo) {
+                idx = 0;
+            } else {
+                idx = (v - lo) * 255U / span;
+                if (idx > 255U) idx = 255U;
+            }
+            dst[IMG_W - 1 - x] = (uint8_t)idx;   /* x 反向写入 */
+        }
+    }
+
+    /* 5. 按当前显示方向变换索引图并上屏。
+     * s_indices 是已经做过 X 轴镜像的 160×120 图（宽×高）。
+     * 四种方向都是相对这张"正视图"的绝对变换，互不累积，所以循环 4 次后必然回到原样。 */
+    switch (s_disp_mode) {
+    case 1:
+        /* 顺时针 90°：源 (x,y) → 新 (119-y, x)。新宽=原高=120，新高=原宽=160 */
+        for (int y = 0; y < IMG_H; y++) {
+            const uint8_t *src = s_indices + (uint32_t)y * IMG_W;
+            for (int x = 0; x < IMG_W; x++) {
+                s_view_indices[(uint32_t)x * IMG_H + (IMG_H - 1 - y)] = src[x];
+            }
+        }
+        LCD_ShowImage256Fit(LCD_ROT_X0, LCD_ROT_Y0,
+                            IMG_H, IMG_W,           /* 源 120x160 */
+                            DISP_ROT_W, DISP_ROT_H, /* 目标 180x240 */
+                            s_palette, s_view_indices);
+        break;
+
+    case 2:
+        /* 旋转 180°：源 (x,y) → 新 (159-x, 119-y)。尺寸不变 160×120 */
+        for (int y = 0; y < IMG_H; y++) {
+            const uint8_t *src = s_indices + (uint32_t)y * IMG_W;
+            uint8_t *dst = s_view_indices + (uint32_t)(IMG_H - 1 - y) * IMG_W;
+            for (int x = 0; x < IMG_W; x++) {
+                dst[IMG_W - 1 - x] = src[x];
+            }
+        }
+        LCD_ShowImage256Fit(LCD_IMG_X0, LCD_IMG_Y0,
+                            IMG_W, IMG_H,           /* 源 160x120 */
+                            DISP_W, DISP_H,         /* 目标 240x180 */
+                            s_palette, s_view_indices);
+        break;
+
+    case 3:
+        /* 逆时针 90°：源 (x,y) → 新 (y, 159-x)。新宽=原高=120，新高=原宽=160 */
+        for (int y = 0; y < IMG_H; y++) {
+            const uint8_t *src = s_indices + (uint32_t)y * IMG_W;
+            for (int x = 0; x < IMG_W; x++) {
+                s_view_indices[(uint32_t)(IMG_W - 1 - x) * IMG_H + y] = src[x];
+            }
+        }
+        LCD_ShowImage256Fit(LCD_ROT_X0, LCD_ROT_Y0,
+                            IMG_H, IMG_W,           /* 源 120x160 */
+                            DISP_ROT_W, DISP_ROT_H, /* 目标 180x240 */
+                            s_palette, s_view_indices);
+        break;
+
+    case 0:
+    default:
+        /* 原样：源 160×120 → 240×180（方案 B，横向拉满，保持 4:3） */
+        LCD_ShowImage256Fit(LCD_IMG_X0, LCD_IMG_Y0,
+                            IMG_W, IMG_H,           /* 源 160x120 */
+                            DISP_W, DISP_H,         /* 目标 240x180 */
+                            s_palette, s_indices);
+        break;
+    }
+
+    /* 6. 找最热/最冷点并在图上叠加十字 + 温度数字。
+     *
+     * 顺序必须在整幅图像刷完之后：图像每帧整块重画，会自然擦掉上一帧的标记，
+     * 所以不需要额外保存/恢复标记区域的旧像素。
+     * 极值在"送入显示的这张图"上找——FFC 完成前是 raw，之后是校正帧，和眼睛看到的一致。 */
+    {
+        int64_t t0 = esp_timer_get_time();
+        stage6_find_extremes(pixels, s_fpa_raw);
+        int64_t t1 = esp_timer_get_time();
+        stage6_draw_temp_overlay();
+        int64_t t2 = esp_timer_get_time();
+
+        static uint32_t tm_logged;
+        if (tm_logged < 5u) {
+            tm_logged++;
+            ESP_LOGI(TAG, "耗时：找极值 %" PRId64 " ms，画标记 %" PRId64 " ms",
+                     (t1 - t0) / 1000, (t2 - t1) / 1000);
+        }
+    }
+}
+
+static void stage6_on_frame(stage6_ctx_t *ctx)
+{
+    uint32_t dev_frame_id = stage6_read_le32(ctx->frame_buf + 4);
+
+    ctx->frame_count++;
+
+    for (int i = 0; i < IMG_PIXELS; i++) {
+        s_raw_frame[i] = (uint16_t)ctx->frame_buf[HDR_LEN + 2 * i]
+                       | (uint16_t)(((uint16_t)ctx->frame_buf[HDR_LEN + 2 * i + 1]) << 8);
+    }
+
+    /* 帧尾 +8 是探测器（FPA）温度原始值，测温曲线依赖它。
+     * 实测 fpa 每 +1000 counts，同一 raw 算出的温度低约 0.89℃，
+     * 而且开机后会随设备升温缓慢爬升（2 分钟约 +400 counts ≈ 0.36℃），
+     * 所以必须逐帧刷新，不能只在启动时读一次。 */
+    {
+        const uint8_t *tail = ctx->frame_buf + HDR_LEN + PAYLOAD_BYTES;
+        uint32_t fpa_raw = stage6_read_le32(tail + 8);
+
+        /* 合理区间保护：异常值（比如帧尾数据损坏）不要污染测温 */
+        if (fpa_raw >= 5000u && fpa_raw <= 60000u) {
+            s_fpa_raw = fpa_raw;
+        }
+        static uint32_t fpa_logged;
+        if (fpa_logged < 3u || (ctx->frame_count % 450u) == 0u) {
+            fpa_logged++;
+            ESP_LOGI(TAG, "FPA 温度原始值 = %" PRIu32, s_fpa_raw);
+        }
+    }
+
+    if (!ctx->first_frame_shown) {
+        ESP_LOGI(TAG, "========================================");
+        ESP_LOGI(TAG, "已读取到第一帧图像，正在上屏显示");
+        ESP_LOGI(TAG, "设备帧号=%" PRIu32 ", 帧长=%u bytes", dev_frame_id, FRAME_PERIOD);
+        ESP_LOGI(TAG, "========================================");
+        stage6_display_frame(s_raw_frame);
+        ctx->first_frame_shown = true;
+    }
+
+    if (ctx->ffc_phase == FFC_CAPTURING) {
+        for (int i = 0; i < IMG_PIXELS; i++) {
+            s_ffc_sum[i] += s_raw_frame[i];
+        }
+        ctx->ffc_captured++;
+
+        if (ctx->ffc_captured >= FFC_CAPTURE_FRAMES) {
+            xEventGroupSetBits(ctx->events, EV_FFC_OPEN);
+        }
+        /* 采参考期间不刷新屏，避免快门关闭的黑帧闪一下 */
+        return;
+    }
+
+    /* FFC 完成后用「减法 + 加回均值」校正：
+     *   corr = raw - ref + mean(ref)
+     * 这一式子与官方 PC 端 magcam.py get_frame() 完全一致：
+     *   corr = raw.astype(int32) - ref.astype(int32); return corr + int(ref.mean())
+     * 减去 ref 是去掉每像素固定偏差（列固定图案噪声），
+     * 加回 mean(ref) 是保持整体量级不变——少了这一步就会全 0 变黑屏。 */
+    const uint16_t *disp_src = s_raw_frame;
+    if (ctx->ffc_done) {
+        int32_t ref_mean = (int32_t)s_ffc_ref_mean;
+        for (int i = 0; i < IMG_PIXELS; i++) {
+            int32_t v = (int32_t)s_raw_frame[i] - (int32_t)s_ffc_ref[i] + ref_mean;
+            if (v < 0) v = 0;
+            if (v > 65535) v = 65535;
+            s_corr_frame[i] = (uint16_t)v;
+        }
+        disp_src = s_corr_frame;
+    }
+
+    /* 持续上屏：每 DISPLAY_EVERY_N_FRAMES 帧刷新一次。
+       统一走 1%~99% 百分位拉伸（与 PC 端 auto_range 一致），避免坏点撑爆量程。 */
+    if ((ctx->frame_count % DISPLAY_EVERY_N_FRAMES) == 0) {
+        stage6_display_frame(disp_src);
+    }
+
+    /* 开机自动 FFC：首帧上屏、预热若干帧后触发一次 */
+    if (!ctx->ffc_initial_done && ctx->frame_count >= FFC_WARMUP_FRAMES &&
+        ctx->ffc_phase == FFC_IDLE && ctx->dev_hdl != NULL) {
+        ESP_LOGI(TAG, "开机 FFC：预热 %u 帧后触发", FFC_WARMUP_FRAMES);
+        ctx->ffc_initial_done = true;
+        xEventGroupSetBits(ctx->events, EV_FFC_CLOSE);
+    }
+
+    if (ctx->ffc_done && ctx->ffc_phase == FFC_IDLE) {
+        TickType_t now = xTaskGetTickCount();
+        if ((now - ctx->last_ffc_tick) >= pdMS_TO_TICKS(FFC_INTERVAL_MS)) {
+            xEventGroupSetBits(ctx->events, EV_FFC_CLOSE);
+            ctx->last_ffc_tick = now;
+        }
+    }
+
+    ctx->fps_frames++;
+    if (ctx->fps_frames >= 30) {
+        TickType_t now = xTaskGetTickCount();
+        uint32_t elapsed_ms = (uint32_t)((now - ctx->fps_tick) * portTICK_PERIOD_MS);
+        uint32_t fps = elapsed_ms > 0 ? (30000U / elapsed_ms) : 0;
+        ESP_LOGI(TAG, "frame=%" PRIu32 " dev_frame=%" PRIu32
+                 " period=%u fps≈%" PRIu32,
+                 ctx->frame_count, dev_frame_id, FRAME_PERIOD, fps);
+        ctx->fps_tick = now;
+        ctx->fps_frames = 0;
+    }
+}
+
+static void stage6_feed_stream(stage6_ctx_t *ctx, const uint8_t *data, size_t len)
+{
+    for (size_t i = 0; i < len; i++) {
+        uint8_t b = data[i];
+
+        if (!ctx->in_frame) {
+            ctx->magic_shift = (ctx->magic_shift << 8) | b;
+            if (ctx->magic_shift == 0x1BB1B11BU) {
+                ctx->frame_buf[0] = FRAME_MAGIC_B0;
+                ctx->frame_buf[1] = FRAME_MAGIC_B1;
+                ctx->frame_buf[2] = FRAME_MAGIC_B2;
+                ctx->frame_buf[3] = FRAME_MAGIC_B3;
+                ctx->frame_len = 4;
+                ctx->in_frame = true;
+                ctx->magic_shift = 0;
+            }
+            continue;
+        }
+
+        ctx->frame_buf[ctx->frame_len++] = b;
+
+        if (ctx->frame_len >= FRAME_PERIOD) {
+            const uint8_t *tail = ctx->frame_buf + HDR_LEN + PAYLOAD_BYTES;
+            bool tail_ok = (tail[0] == TAIL_MAGIC_B0 &&
+                            tail[1] == TAIL_MAGIC_B1 &&
+                            tail[2] == TAIL_MAGIC_B2 &&
+                            tail[3] == TAIL_MAGIC_B3);
+
+            if (tail_ok) {
+                stage6_on_frame(ctx);
+            } else {
+                static uint32_t bad_frames = 0;
+                bad_frames++;
+                if (bad_frames <= 5 || (bad_frames % 100) == 0) {
+                    ESP_LOGW(TAG, "丢弃一帧：帧尾 magic 不匹配 (0x%02X %02X %02X %02X)，累计 %" PRIu32,
+                             tail[0], tail[1], tail[2], tail[3], bad_frames);
+                }
+            }
+
+            ctx->in_frame = false;
+            ctx->frame_len = 0;
+            ctx->magic_shift = 0;
+        }
+    }
+}
+
+/* ---------------- 图像流任务 ---------------- */
+
+static void stage6_stream_task(void *arg)
+{
+    stage6_ctx_t *ctx = (stage6_ctx_t *)arg;
+    usb_transfer_t *transfer = NULL;
+    esp_err_t err;
+
+    err = usb_host_transfer_alloc(STREAM_CHUNK, 0, &transfer);
+    if (err != ESP_OK || transfer == NULL) {
+        ESP_LOGE(TAG, "分配 EP 0x81 transfer 失败: %s", esp_err_to_name(err));
+        return;
+    }
+
+    transfer->device_handle = ctx->dev_hdl;
+    transfer->bEndpointAddress = EP_IMG_IN;
+    transfer->num_bytes = STREAM_CHUNK;
+    transfer->actual_num_bytes = 0;
+    transfer->timeout_ms = 0;
+
+    ctx->stream_result.sem = ctx->stream_done;
+    ESP_LOGI(TAG, "EP 0x81 持续排空任务已启动");
+
+    while (!ctx->stream_stop) {
+        transfer->num_bytes = STREAM_CHUNK;
+        transfer->actual_num_bytes = 0;
+
+        err = stage6_submit_and_wait(transfer, &ctx->stream_result);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "EP 0x81 传输失败，停止取流: %s", esp_err_to_name(err));
+            break;
+        }
+
+        if (ctx->stream_result.actual_num_bytes > 0) {
+            stage6_feed_stream(ctx, transfer->data_buffer,
+                               (size_t)ctx->stream_result.actual_num_bytes);
+        }
+    }
+
+    usb_host_transfer_free(transfer);
+    ctx->stream_stop = true;
+}
+
+/* ---------------- USB Host 事件与命令任务 ---------------- */
+
+static void stage6_host_lib_task(void *arg)
+{
+    uint32_t event_flags = 0;
+
+    (void)arg;
+    while (1) {
+        esp_err_t err = usb_host_lib_handle_events(portMAX_DELAY, &event_flags);
+        if (err != ESP_OK && err != ESP_ERR_TIMEOUT) {
+            ESP_LOGW(TAG, "usb_host_lib_handle_events: %s", esp_err_to_name(err));
+        }
+    }
+}
+
+static void stage6_client_event_cb(const usb_host_client_event_msg_t *event_msg, void *arg)
+{
+    stage6_ctx_t *ctx = (stage6_ctx_t *)arg;
+
+    switch (event_msg->event) {
+    case USB_HOST_CLIENT_EVENT_NEW_DEV:
+        ctx->pending_addr = event_msg->new_dev.address;
+        ESP_LOGI(TAG, "发现新 USB 设备，地址 = %u", ctx->pending_addr);
+        xEventGroupSetBits(ctx->events, EV_NEW_DEV);
+        break;
+
+    case USB_HOST_CLIENT_EVENT_DEV_GONE:
+        ESP_LOGW(TAG, "设备断开");
+        if (ctx->dev_hdl == event_msg->dev_gone.dev_hdl) {
+            xEventGroupSetBits(ctx->events, EV_DEV_GONE);
+        }
+        break;
+
+    default:
+        break;
+    }
+}
+
+static void stage6_client_events_task(void *arg)
+{
+    (void)arg;
+
+    while (1) {
+        esp_err_t err = usb_host_client_handle_events(s_ctx.client_hdl, portMAX_DELAY);
+        if (err != ESP_OK && err != ESP_ERR_TIMEOUT) {
+            ESP_LOGW(TAG, "usb_host_client_handle_events: %s", esp_err_to_name(err));
+        }
+    }
+}
+
+/* ---------------- 设备探测与流启动 ---------------- */
+
+static bool stage6_endpoints_exist(const usb_config_desc_t *config_desc)
+{
+    int offset = 0;
+    const usb_ep_desc_t *ep;
+
+    ep = usb_parse_endpoint_descriptor_by_address(config_desc, 0, 0,
+                                                  EP_CMD_OUT, &offset);
+    if (ep == NULL) {
+        ESP_LOGE(TAG, "配置描述符里找不到 EP 0x%02X", EP_CMD_OUT);
+        return false;
+    }
+
+    offset = 0;
+    ep = usb_parse_endpoint_descriptor_by_address(config_desc, 0, 0,
+                                                  EP_CMD_IN, &offset);
+    if (ep == NULL) {
+        ESP_LOGE(TAG, "配置描述符里找不到 EP 0x%02X", EP_CMD_IN);
+        return false;
+    }
+
+    offset = 0;
+    ep = usb_parse_endpoint_descriptor_by_address(config_desc, 0, 0,
+                                                  EP_IMG_IN, &offset);
+    if (ep == NULL) {
+        ESP_LOGE(TAG, "配置描述符里找不到 EP 0x%02X", EP_IMG_IN);
+        return false;
+    }
+
+    return true;
+}
+
+static void stage6_close_device(stage6_ctx_t *ctx, usb_device_handle_t *dev_hdl,
+                                bool claimed)
+{
+    ctx->stream_stop = true;
+
+    if (claimed && *dev_hdl != NULL) {
+        usb_host_interface_release(ctx->client_hdl, *dev_hdl, 0);
+    }
+    if (*dev_hdl != NULL) {
+        usb_host_device_close(ctx->client_hdl, *dev_hdl);
+        *dev_hdl = NULL;
+    }
+    ctx->dev_hdl = NULL;
+}
+
+static void stage6_probe_device(stage6_ctx_t *ctx, uint8_t dev_addr)
+{
+    usb_device_handle_t dev_hdl = NULL;
+    const usb_device_desc_t *dev_desc = NULL;
+    const usb_config_desc_t *config_desc = NULL;
+    usb_device_info_t dev_info;
+    bool claimed = false;
+    uint8_t resp[PARAM1_RESPONSE_BYTES];
+    size_t resp_len = 0;
+    esp_err_t err;
+
+    err = usb_host_device_open(ctx->client_hdl, dev_addr, &dev_hdl);
+    if (err != ESP_OK || dev_hdl == NULL) {
+        ESP_LOGE(TAG, "打开设备失败: %s", esp_err_to_name(err));
+        return;
+    }
+
+    err = usb_host_get_device_descriptor(dev_hdl, &dev_desc);
+    if (err != ESP_OK || dev_desc == NULL) {
+        stage6_close_device(ctx, &dev_hdl, false);
+        return;
+    }
+
+    ESP_LOGI(TAG, "USB 设备: VID=0x%04X PID=0x%04X class=0x%02X/0x%02X/0x%02X",
+             dev_desc->idVendor, dev_desc->idProduct,
+             dev_desc->bDeviceClass, dev_desc->bDeviceSubClass,
+             dev_desc->bDeviceProtocol);
+
+    if (!stage6_is_mag160(dev_desc)) {
+        ESP_LOGW(TAG, "不是 MAG160Core，忽略");
+        stage6_close_device(ctx, &dev_hdl, false);
+        return;
+    }
+
+    ESP_LOGI(TAG, "MAG160Core 匹配成功");
+
+    if (usb_host_device_info(dev_hdl, &dev_info) == ESP_OK) {
+        ESP_LOGI(TAG, "USB speed=%s", stage6_speed_name(dev_info.speed));
+    }
+
+    err = usb_host_get_active_config_descriptor(dev_hdl, &config_desc);
+    if (err != ESP_OK || config_desc == NULL) {
+        stage6_close_device(ctx, &dev_hdl, false);
+        return;
+    }
+
+    if (!stage6_endpoints_exist(config_desc)) {
+        stage6_close_device(ctx, &dev_hdl, false);
+        return;
+    }
+
+    err = usb_host_interface_claim(ctx->client_hdl, dev_hdl, 0, 0);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "claim interface 0 失败: %s", esp_err_to_name(err));
+        stage6_close_device(ctx, &dev_hdl, false);
+        return;
+    }
+    claimed = true;
+    ctx->dev_hdl = dev_hdl;
+
+    /* 先停掉可能存在的旧流 */
+    memset(resp, 0, sizeof(resp));
+    resp_len = 0;
+    err = stage6_cmd(ctx, CMD_STOP_XFER, 0, true, resp, sizeof(resp), &resp_len);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "StopTransferImg 失败: %s", esp_err_to_name(err));
+    }
+
+    /* 读参数，确认 160×120 */
+    bool got_param = false;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t fps = 0;
+
+    for (int attempt = 1; attempt <= PARAM1_RETRY_TIMES; attempt++) {
+        memset(resp, 0, sizeof(resp));
+        resp_len = 0;
+        err = stage6_cmd(ctx, CMD_GET_PARAM1, 0, false,
+                         resp, sizeof(resp), &resp_len);
+        if (err == ESP_OK && resp_len >= 32 &&
+            stage6_read_le32(resp) == ACK_GET_PARAM1) {
+            width = stage6_read_le32(resp + 20);
+            height = stage6_read_le32(resp + 24);
+            fps = stage6_read_le32(resp + 28);
+            got_param = true;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(PARAM1_RETRY_DELAY_MS));
+    }
+
+    if (!got_param || width != IMG_W || height != IMG_H) {
+        ESP_LOGE(TAG, "GetParameter1 失败或分辨率不是 160×120: W=%" PRIu32
+                 " H=%" PRIu32, width, height);
+        stage6_close_device(ctx, &dev_hdl, claimed);
+        return;
+    }
+
+    ESP_LOGI(TAG, "摄像头参数: W=%" PRIu32 " H=%" PRIu32 " fps=%" PRIu32,
+             width, height, fps);
+
+    /* 初始化屏幕，先清成黑色，后面只在图像区刷新。
+     * 显示方向已在上电时从 NVS 恢复，这里按恢复后的方向决定文字放在哪。 */
+    ili9341_init();
+    ili9341_fill_screen(0x0000);
+    s_mode_dirty = false;
+    s_last_portrait = stage6_is_portrait_mode(s_disp_mode);
+    stage6_draw_mode_text(s_pal_mode);
+    ESP_LOGI(TAG, "ILI9341 已清屏，当前方向 %s；横屏 %dx%d @ (%d,%d)，竖屏 %dx%d @ (%d,%d)",
+             stage6_mode_name(s_disp_mode),
+             DISP_W, DISP_H, LCD_IMG_X0, LCD_IMG_Y0,
+             DISP_ROT_W, DISP_ROT_H, LCD_ROT_X0, LCD_ROT_Y0);
+    ESP_LOGI(TAG, "测温表 %dx%d 点（raw %d..%d / fpa %d..%d），校准偏移 %+.1f℃",
+             TEMP_RAW_N, TEMP_FPA_N,
+             TEMP_RAW_MIN, TEMP_RAW_MIN + (TEMP_RAW_N - 1) * TEMP_RAW_STEP,
+             TEMP_FPA_MIN, TEMP_FPA_MIN + (TEMP_FPA_N - 1) * TEMP_FPA_STEP,
+             s_temp_off_tenths / 10.0);
+
+    /* 必须先启动 EP 0x81 排空任务，再发 StartTransferImg */
+    ctx->stream_stop = false;
+    ctx->frame_count = 0;
+    ctx->fps_tick = xTaskGetTickCount();
+    ctx->fps_frames = 0;
+    ctx->ffc_phase = FFC_IDLE;
+    ctx->ffc_captured = 0;
+    ctx->ffc_done = false;
+    ctx->ffc_initial_done = false;
+    s_temp_ready = false;
+    ctx->first_frame_shown = false;
+    ctx->last_ffc_tick = xTaskGetTickCount();
+    ctx->in_frame = false;
+    ctx->frame_len = 0;
+    ctx->magic_shift = 0;
+
+    xTaskCreate(stage6_stream_task, "img_stream", 6144, ctx, 5, NULL);
+    vTaskDelay(pdMS_TO_TICKS(20));
+
+    memset(resp, 0, sizeof(resp));
+    resp_len = 0;
+    err = stage6_cmd(ctx, CMD_START_XFER, 0, true, resp, sizeof(resp), &resp_len);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "StartTransferImg 失败: %s", esp_err_to_name(err));
+        stage6_close_device(ctx, &dev_hdl, claimed);
+        return;
+    }
+
+    ESP_LOGI(TAG, "图像流已启动，等待第一帧...");
+}
+
+/* ---------------- 主客户端任务 ---------------- */
+
+static void stage6_client_task(void *arg)
+{
+    (void)arg;
+
+    memset(&s_ctx, 0, sizeof(s_ctx));
+    memset(s_ffc_sum, 0, sizeof(s_ffc_sum));
+
+    s_ctx.events = xEventGroupCreate();
+    s_ctx.cmd_done = xSemaphoreCreateBinary();
+    s_ctx.stream_done = xSemaphoreCreateBinary();
+    if (s_ctx.events == NULL || s_ctx.cmd_done == NULL || s_ctx.stream_done == NULL) {
+        ESP_LOGE(TAG, "创建同步对象失败");
+        vTaskDelete(NULL);
+        return;
+    }
+
+    s_ctx.cmd_result.sem = s_ctx.cmd_done;
+
+    stage6_init_palette();
+
+    usb_host_config_t host_config;
+    memset(&host_config, 0, sizeof(host_config));
+    host_config.skip_phy_setup = false;
+    host_config.root_port_unpowered = false;
+    host_config.intr_flags = ESP_INTR_FLAG_LOWMED;
+    host_config.peripheral_map = 0;
+
+    esp_err_t err = usb_host_install(&host_config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "usb_host_install 失败: %s", esp_err_to_name(err));
+        vTaskDelete(NULL);
+        return;
+    }
+
+    xTaskCreate(stage6_host_lib_task, "usb_host_daemon", 4096, NULL, 5, NULL);
+
+    usb_host_client_config_t client_config;
+    memset(&client_config, 0, sizeof(client_config));
+    client_config.is_synchronous = false;
+    client_config.max_num_event_msg = 8;
+    client_config.async.client_event_callback = stage6_client_event_cb;
+    client_config.async.callback_arg = &s_ctx;
+
+    err = usb_host_client_register(&client_config, &s_ctx.client_hdl);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "usb_host_client_register 失败: %s", esp_err_to_name(err));
+        vTaskDelete(NULL);
+        return;
+    }
+
+    xTaskCreate(stage6_client_events_task, "usb_client_events", 4096, NULL, 5, NULL);
+    ESP_LOGI(TAG, "USB Host 已就绪，等待摄像头接入 Type-A 口...");
+
+    while (1) {
+        EventBits_t bits = xEventGroupWaitBits(
+            s_ctx.events,
+            EV_NEW_DEV | EV_DEV_GONE | EV_FFC_CLOSE | EV_FFC_OPEN,
+            pdTRUE,
+            pdFALSE,
+            portMAX_DELAY);
+
+        if (bits & EV_DEV_GONE) {
+            ESP_LOGW(TAG, "摄像头断开，停止取流");
+            usb_device_handle_t dead_hdl = s_ctx.dev_hdl;
+            if (dead_hdl != NULL) {
+                usb_host_interface_release(s_ctx.client_hdl, dead_hdl, 0);
+                usb_host_device_close(s_ctx.client_hdl, dead_hdl);
+            }
+            s_ctx.dev_hdl = NULL;
+            s_ctx.stream_stop = true;
+        }
+
+        if (bits & EV_NEW_DEV) {
+            stage6_probe_device(&s_ctx, s_ctx.pending_addr);
+        }
+
+        if ((bits & EV_FFC_CLOSE) && s_ctx.dev_hdl != NULL &&
+            s_ctx.ffc_phase == FFC_IDLE) {
+            uint8_t resp[PARAM1_RESPONSE_BYTES];
+            size_t resp_len = 0;
+
+            ESP_LOGI(TAG, "FFC：关闭快门，等待稳定...");
+            s_temp_ready = false;    /* 快门已关，画面全黑，温度暂时无意义 */
+            err = stage6_cmd(&s_ctx, CMD_SET_SHUTTER, 0, false,
+                             resp, sizeof(resp), &resp_len);
+            if (err == ESP_OK) {
+                /* 官方 PC 端 trigger_ffc(settle=0.4)：关快门后等 0.4 秒，
+                 * 让快门机械动作到位、传感器输出稳定，再开始采参考帧。
+                 * 少了这个等待会采到过渡帧，参考值虚高，校正后全黑。 */
+                vTaskDelay(pdMS_TO_TICKS(400));
+                memset(s_ffc_sum, 0, sizeof(s_ffc_sum));
+                s_ctx.ffc_captured = 0;
+                s_ctx.ffc_phase = FFC_CAPTURING;
+                ESP_LOGI(TAG, "FFC：快门已关，开始采集 %d 帧参考", FFC_CAPTURE_FRAMES);
+            } else {
+                ESP_LOGE(TAG, "FFC 关快门失败: %s", esp_err_to_name(err));
+            }
+        }
+
+        if ((bits & EV_FFC_OPEN) && s_ctx.dev_hdl != NULL &&
+            s_ctx.ffc_phase == FFC_CAPTURING) {
+            uint8_t resp[PARAM1_RESPONSE_BYTES];
+            size_t resp_len = 0;
+
+            /* 先算参考帧和它的均值，再开快门 */
+            uint64_t sum = 0;
+            for (int i = 0; i < IMG_PIXELS; i++) {
+                s_ffc_ref[i] = (uint16_t)(s_ffc_sum[i] / FFC_CAPTURE_FRAMES);
+                sum += s_ffc_ref[i];
+            }
+            s_ffc_ref_mean = (uint32_t)(sum / IMG_PIXELS);
+
+            ESP_LOGI(TAG, "FFC：参考帧均值=%" PRIu32 "，打开快门...", s_ffc_ref_mean);
+            err = stage6_cmd(&s_ctx, CMD_SET_SHUTTER, 1, false,
+                             resp, sizeof(resp), &resp_len);
+            if (err == ESP_OK) {
+                vTaskDelay(pdMS_TO_TICKS(400));   /* 等快门完全打开再恢复正常显示 */
+                s_ctx.ffc_phase = FFC_IDLE;
+                s_ctx.ffc_done = true;
+                s_temp_ready = true;      /* 校正完成，温度读数可信，开始显示标记 */
+                s_ctx.last_ffc_tick = xTaskGetTickCount();
+                ESP_LOGI(TAG, "FFC 完成，开始显示校正后画面");
+            } else {
+                ESP_LOGE(TAG, "FFC 开快门失败: %s", esp_err_to_name(err));
+                s_ctx.ffc_phase = FFC_IDLE;
+            }
+        }
+    }
+}
+
+void stage6_run(void)
+{
+    ESP_LOGI(TAG, "创建阶段 5 客户端任务");
+
+    /* 先把上次的显示方向读出来：后面点屏时要按它决定图像区和文字位置 */
+    stage6_nvs_init();
+    stage6_load_disp_mode();
+    stage6_load_temp_offset();
+
+    /* 按键先初始化：不依赖 USB，摄像头没插也能响应 */
+    stage6_keys_init();
+    BaseType_t kok = xTaskCreate(stage6_key_task, "stage6_keys", 3072,
+                                 NULL, 4, NULL);
+    if (kok != pdPASS) {
+        ESP_LOGE(TAG, "创建按键任务失败");
+    }
+
+    BaseType_t ok = xTaskCreate(stage6_client_task, "stage6_client", 8192,
+                                NULL, 5, NULL);
+    if (ok != pdPASS) {
+        ESP_LOGE(TAG, "创建 stage6_client 任务失败");
+    }
+}

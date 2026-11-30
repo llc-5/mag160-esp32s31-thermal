@@ -857,6 +857,27 @@ static void stage5_display_frame(const uint16_t *pixels)
     }
     span = hi - lo;
 
+    /* 【阶段 6 前置诊断】打印画面 raw 的实际分布，用来判断测温斜率量级。
+     * 每 3 帧调用一次，从第 40 次调用（约 120 帧 ≈ 8 秒，FFC 已完成）起打 4 条。 */
+    {
+        static uint32_t s_call_cnt;
+        s_call_cnt++;
+        if (s_call_cnt >= 40u && s_call_cnt < 44u) {
+            uint64_t sum = 0;
+            uint16_t mn = 0xFFFF, mx = 0;
+            for (int i = 0; i < IMG_PIXELS; i++) {
+                uint16_t v = pixels[i];
+                sum += v;
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+            }
+            ESP_LOGI(TAG, "raw分布[%u]: p1=%" PRIu32 " p99=%" PRIu32 " span=%" PRIu32
+                     " mean=%" PRIu32 " min=%u max=%u",
+                     (unsigned)s_call_cnt, lo, hi, span,
+                     (uint32_t)(sum / IMG_PIXELS), mn, mx);
+        }
+    }
+
     /* 4. 归一化到 0..255，同时做水平镜像。
        摄像头输出的像素是 X 轴反向的（左右颠倒），这里在写入索引图时
        把每行倒序存放，等价于左右翻转一次，显示出来就与实际场景同向。
@@ -944,6 +965,21 @@ static void stage5_on_frame(stage5_ctx_t *ctx)
     for (int i = 0; i < IMG_PIXELS; i++) {
         s_raw_frame[i] = (uint16_t)ctx->frame_buf[HDR_LEN + 2 * i]
                        | (uint16_t)(((uint16_t)ctx->frame_buf[HDR_LEN + 2 * i + 1]) << 8);
+    }
+
+    /* 【阶段 6 前置诊断】帧尾 +8 是探测器（FPA）温度原始值。
+     * 测温曲线依赖它：fpa 每 +1000 counts，同一 raw 算出的温度低约 0.89℃。
+     * 先确认它是多少、是否稳定，再决定测温表怎么建。 */
+    {
+        const uint8_t *tail = ctx->frame_buf + HDR_LEN + PAYLOAD_BYTES;
+        uint32_t fpa_raw = stage5_read_le32(tail + 8);
+        static uint32_t fpa_logged;
+        if (fpa_logged < 6u || (ctx->frame_count % 150u) == 0u) {
+            fpa_logged++;
+            ESP_LOGI(TAG, "帧尾 FPA 温度原始值 = %" PRIu32 " (0x%08" PRIX32
+                     ")，tail+4 帧号=%" PRIu32,
+                     fpa_raw, fpa_raw, stage5_read_le32(tail + 4));
+        }
     }
 
     if (!ctx->first_frame_shown) {

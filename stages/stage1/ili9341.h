@@ -58,4 +58,19 @@ void LCD_ShowPacked(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
 void LCD_DrawBitmap1bpp(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                         const uint8_t *bmp, uint16_t fg, uint16_t bg);
 
+/* 一次开窗连续画 n 个字模（等宽等高的 1bpp 字模表），比逐字符调用快得多。
+ *
+ * 逐字符调用时每个字符都要重新发一遍 0x2A/0x2B 窗口命令，而 spi_device_transmit
+ * 的固定开销约 200µs（远大于数据本身），所以 6 个字符要 36 次事务 ≈ 7ms。
+ * 这里把整行拼好后一次开窗发完，n 个字符只需 1 次开窗。
+ *
+ * glyph_base   : 字模表起始地址，第 k 个字模在 base + k*stride
+ * glyph_stride : 单个字模字节数（= (gw/8)*gh）
+ * indices      : n 个要画的字模下标
+ * gw 必须是 8 的倍数（1bpp 行对齐）。 */
+void LCD_DrawGlyphRun(uint16_t x, uint16_t y, uint16_t n,
+                      const uint8_t *glyph_base, uint16_t glyph_stride,
+                      const uint8_t *indices, uint16_t gw, uint16_t gh,
+                      uint16_t fg, uint16_t bg);
+
 #endif

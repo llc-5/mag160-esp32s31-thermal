@@ -370,6 +370,70 @@ void LCD_DrawBitmap1bpp(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
     cs_high();
 }
 
+/* 一次开窗连续画 n 个字模。详见 ili9341.h 的说明。 */
+void LCD_DrawGlyphRun(uint16_t x, uint16_t y, uint16_t n,
+                      const uint8_t *glyph_base, uint16_t glyph_stride,
+                      const uint8_t *indices, uint16_t gw, uint16_t gh,
+                      uint16_t fg, uint16_t bg)
+{
+    static uint8_t line[LCD_WIDTH * 2];
+    uint8_t  cmd = 0x2C;
+    uint16_t row_bytes;
+    uint16_t total_w;
+    uint16_t r, k, i;
+
+    if (glyph_base == NULL || indices == NULL || n == 0 || gw == 0 || gh == 0) {
+        return;
+    }
+    if ((gw & 7u) != 0u) {
+        return;                       /* 1bpp 行对齐要求 */
+    }
+    total_w = (uint16_t)(n * gw);
+    if (total_w > LCD_WIDTH) {
+        total_w = (uint16_t)(LCD_WIDTH / gw) * gw;
+        n = (uint16_t)(total_w / gw);
+        if (n == 0) {
+            return;
+        }
+    }
+    if (x >= LCD_WIDTH || y >= LCD_HEIGHT) {
+        return;
+    }
+    if (x + total_w > LCD_WIDTH) {
+        total_w = (uint16_t)(LCD_WIDTH - x);
+    }
+    if (y + gh > LCD_HEIGHT) {
+        gh = (uint16_t)(LCD_HEIGHT - y);
+    }
+
+    row_bytes = (uint16_t)(gw / 8u);
+
+    ili9341_set_window(x, y, (uint16_t)(x + total_w - 1), (uint16_t)(y + gh - 1));
+
+    cs_low();
+    gpio_set_level(PIN_DC, 0);
+    spi_tx(&cmd, 1);
+    gpio_set_level(PIN_DC, 1);
+
+    for (r = 0; r < gh; r++) {
+        uint16_t px = 0;
+        for (k = 0; k < n; k++) {
+            const uint8_t *src = glyph_base
+                               + (uint32_t)indices[k] * glyph_stride
+                               + (uint32_t)r * row_bytes;
+            for (i = 0; i < gw; i++) {
+                uint8_t bit = (uint8_t)((src[i >> 3] >> (7 - (i & 7))) & 1u);
+                uint16_t c = bit ? fg : bg;
+                line[px * 2]     = (uint8_t)(c >> 8);
+                line[px * 2 + 1] = (uint8_t)(c & 0xFF);
+                px++;
+            }
+        }
+        spi_tx(line, (uint32_t)px * 2);
+    }
+    cs_high();
+}
+
 void ili9341_init(void)
 {
     gpio_config_t io;
