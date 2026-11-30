@@ -1,2 +1,9 @@
-idf_component_register(SRCS "main.c"
-                    INCLUDE_DIRS ".")
+idf_component_register(
+    SRCS
+        "main.c"
+        "../stages/stage1/stage1.c"
+        "../stages/stage1/ili9341.c"
+    INCLUDE_DIRS
+        "."
+        "../stages/stage1"
+)
