@@ -4,11 +4,12 @@
  * 本阶段目标：
  *   1. 沿用阶段 4.1 已验证的取流 / FFC / 百分位拉伸 / X 轴镜像链路；
  *   2. 键1 铁红、键2 彩虹、键3 白热，实时切 LUT，上方文字同步变；
- *   3. 键4 把画面顺时针旋转 90°（240×180 横屏 ↔ 180×240 竖屏），再按转回来。
+ *   3. 键4 循环切换显示方向：0° → 顺时针 90° → 180° → 逆时针 90° → 0°，
+ *      当前方向写入 NVS，断电重启后自动恢复上次的位置。
  *
  * 布局：
- *   横屏 源 160×120 → 240×180 @ (0,70)，上方 70px 放模式文字
- *   旋转 源 120×160 → 180×240 @ (30,40)，上方 40px 放模式文字
+ *   横屏（0°/180°） 源 160×120 → 240×180 @ (0,70)，上方 70px 放模式文字
+ *   竖屏（90°/270°）源 120×160 → 180×240 @ (30,40)，上方 40px 放模式文字
  *
  * 并发约定：按键任务只改标志位，SPI 全部由 img_stream 任务独占操作。
  * ========================================================================== */
@@ -24,6 +25,9 @@
 #include "esp_err.h"
 #include "esp_intr_alloc.h"
 #include "esp_log.h"
+
+#include "nvs.h"
+#include "nvs_flash.h"
 
 #include "driver/gpio.h"
 
@@ -88,13 +92,20 @@ static const char *TAG = "STAGE5";
  *   上方空白区放模式文字
  *
  * 旋转 90° 后：源图变 120×160（纵向 3:4），同样按 1.5 倍放大到 180×240，
- *   起点 (30, 40)，上方留 40px 放模式文字。 */
+ *   起点 (30, 40)，上方留 40px 放模式文字。
+ *
+ * 显示方向共 4 态循环（占满 0°/90°/180°/270° 四个正交方向）：
+ *   mode 0  原样      源 160×120 → 240×180 @ (0,70)   横屏
+ *   mode 1  顺时针 90° 源 120×160 → 180×240 @ (30,40)  竖屏
+ *   mode 2  旋转 180°  源 160×120 → 240×180 @ (0,70)   横屏
+ *   mode 3  逆时针 90° 源 120×160 → 180×240 @ (30,40)  竖屏
+ * 当前 mode 存 NVS，断电重启后恢复。 */
 #define DISP_W                  240
 #define DISP_H                  180
 #define LCD_IMG_X0              ((LCD_WIDTH - DISP_W) / 2)     /* = 0 */
 #define LCD_IMG_Y0              ((LCD_HEIGHT - DISP_H) / 2)    /* = 70 */
 
-/* 旋转 90° 后的显示尺寸：源 120×160 × 1.5 = 180×240 */
+/* 旋转 90°/270° 后的显示尺寸：源 120×160 × 1.5 = 180×240 */
 #define DISP_ROT_W              180
 #define DISP_ROT_H              240
 #define LCD_ROT_X0              ((LCD_WIDTH - DISP_ROT_W) / 2)  /* = 30 */
@@ -165,7 +176,7 @@ static uint32_t s_ffc_sum[IMG_PIXELS];
 static uint16_t s_ffc_ref[IMG_PIXELS];   /* 关快门参考帧（每像素固定偏差） */
 static uint32_t s_ffc_ref_mean;          /* 参考帧均值，FFC 减法后要加回，保持量级 */
 static uint8_t s_indices[IMG_PIXELS];
-static uint8_t s_rot_indices[IMG_PIXELS];   /* 旋转 90° 后的 120×160 索引图 */
+static uint8_t s_view_indices[IMG_PIXELS];  /* 按当前显示方向变换后的索引图 */
 static uint16_t s_palette[256];
 
 /* ---------------- 小工具 ---------------- */
@@ -386,22 +397,101 @@ typedef enum {
 static volatile pal_mode_t s_pal_mode = PAL_MODE_IRONBOW;
 static volatile bool s_pal_dirty;     /* 切换后置位，显示任务下一帧重算调色板 */
 
-/* 旋转状态：false = 横屏 240×180；true = 顺时针 90°，180×240。
- * 两种布局的图像起点、尺寸、文字位置全都不同，切换时必须整屏重排，
- * 因此单独用一个 dirty 标志让显示任务做一次全屏清理。 */
-static volatile bool s_rotated;
-static volatile bool s_rot_dirty;
+/* ---------------- 显示方向：0°/90°/180°/270° 四态循环 ---------------- */
 
-/* 当前布局上方空白带的高度，也就是图像起始 Y：横屏 70，旋转后 40 */
+/* mode 与画面的对应关系见文件头的布局说明。
+ * 0/2 是横屏（240×180 @ (0,70)），1/3 是竖屏（180×240 @ (30,40)）。
+ * 当前值存 NVS，断电重启后恢复上次的位置。 */
+
+#define DISP_MODE_COUNT         4
+#define NVS_NAMESPACE           "mag160"
+#define NVS_KEY_DISP_MODE       "disp_mode"
+
+static volatile uint8_t s_disp_mode;      /* 0..3 */
+static volatile bool    s_mode_dirty;     /* 变了，显示任务下一帧按新方向重排 */
+static bool             s_last_portrait;  /* 上一次是不是竖屏，用于判断要不要全清 */
+
+/* 当前 mode 是否为竖屏（90° / 270°） */
+static bool stage5_is_portrait_mode(uint8_t mode)
+{
+    return (mode == 1u) || (mode == 3u);
+}
+
+/* 当前布局上方空白带的高度，也就是图像起始 Y：横屏 70，竖屏 40 */
 static uint16_t stage5_top_bar_h(void)
 {
-    return s_rotated ? (uint16_t)LCD_ROT_Y0 : (uint16_t)LCD_IMG_Y0;
+    return stage5_is_portrait_mode(s_disp_mode) ? (uint16_t)LCD_ROT_Y0
+                                                : (uint16_t)LCD_IMG_Y0;
 }
 
 /* 24px 模式文字在这条空白带里垂直居中 */
 static uint16_t stage5_mode_text_y(void)
 {
     return (uint16_t)((stage5_top_bar_h() - GLYPH_H) / 2u);
+}
+
+/* 方向名称，只用于串口日志 */
+static const char *stage5_mode_name(uint8_t mode)
+{
+    switch (mode) {
+    case 1:  return "顺时针 90°";
+    case 2:  return "旋转 180°";
+    case 3:  return "逆时针 90°";
+    case 0:
+    default: return "原样 0°";
+    }
+}
+
+/* 初始化 NVS：分区表里已有 0x9000/24KB 的 nvs 分区，直接用 */
+static void stage5_nvs_init(void)
+{
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        /* 分区满了或版本不匹配：擦掉重建。这里只存一个字节，擦除无副作用 */
+        ESP_LOGW(TAG, "NVS 需重建 (%s)，擦除中...", esp_err_to_name(err));
+        nvs_flash_erase();
+        err = nvs_flash_init();
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "NVS 初始化失败 (%s)，方向记忆功能不可用", esp_err_to_name(err));
+    }
+}
+
+/* 上电读取上次的显示方向 */
+static void stage5_load_disp_mode(void)
+{
+    nvs_handle_t h;
+    uint8_t v = 0;
+
+    s_disp_mode = 0;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
+        ESP_LOGI(TAG, "未找到已保存的显示方向，使用默认 0°");
+        return;
+    }
+    if (nvs_get_u8(h, NVS_KEY_DISP_MODE, &v) == ESP_OK && v < DISP_MODE_COUNT) {
+        s_disp_mode = v;
+        ESP_LOGI(TAG, "已恢复上次的显示方向: %s", stage5_mode_name(v));
+    } else {
+        ESP_LOGI(TAG, "未找到已保存的显示方向，使用默认 0°");
+    }
+    nvs_close(h);
+}
+
+/* 保存当前显示方向（按键时调用，一次写入 1 字节，磨损可忽略） */
+static void stage5_save_disp_mode(uint8_t mode)
+{
+    nvs_handle_t h;
+
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) {
+        ESP_LOGW(TAG, "打开 NVS 失败，方向未保存");
+        return;
+    }
+    if (nvs_set_u8(h, NVS_KEY_DISP_MODE, mode) == ESP_OK) {
+        nvs_commit(h);
+    } else {
+        ESP_LOGW(TAG, "写入 NVS 失败，方向未保存");
+    }
+    nvs_close(h);
 }
 
 /* 当前模式对应的 LUT 指针 */
@@ -475,7 +565,7 @@ static void stage5_draw_mode_text(pal_mode_t mode)
 
 typedef enum {
     KEY_ACT_PALETTE = 0,   /* 切调色板，用 mode 字段 */
-    KEY_ACT_ROTATE,        /* 切换 0° / 90°，忽略 mode 字段 */
+    KEY_ACT_ROTATE,        /* 循环切换显示方向 0→1→2→3→0，忽略 mode 字段 */
 } key_action_t;
 
 typedef struct {
@@ -489,7 +579,7 @@ static const key_map_t s_keys[KEY_COUNT] = {
     { KEY_GPIO_IRONBOW,  KEY_ACT_PALETTE, PAL_MODE_IRONBOW,  "铁红" },
     { KEY_GPIO_RAINBOW,  KEY_ACT_PALETTE, PAL_MODE_RAINBOW,  "彩虹" },
     { KEY_GPIO_WHITEHOT, KEY_ACT_PALETTE, PAL_MODE_WHITEHOT, "白热" },
-    { KEY_GPIO_ROTATE,   KEY_ACT_ROTATE,  PAL_MODE_IRONBOW,  "旋转90°" },
+    { KEY_GPIO_ROTATE,   KEY_ACT_ROTATE,  PAL_MODE_IRONBOW,  "旋转" },
 };
 
 static void stage5_keys_init(void)
@@ -540,10 +630,13 @@ static void stage5_key_task(void *arg)
                 stable[i] = lv;
                 if (lv == 0) {              /* 按下 = 低电平 */
                     if (s_keys[i].action == KEY_ACT_ROTATE) {
-                        s_rotated = !s_rotated;   /* 再按一次转回来 */
-                        s_rot_dirty = true;
-                        ESP_LOGI(TAG, "按键按下 -> 图像旋转: %s",
-                                 s_rotated ? "顺时针 90°" : "恢复横屏");
+                        /* 四态循环：0° → 顺时针 90° → 180° → 逆时针 90° → 0° */
+                        uint8_t m = (uint8_t)((s_disp_mode + 1u) % DISP_MODE_COUNT);
+                        s_disp_mode = m;
+                        s_mode_dirty = true;
+                        stage5_save_disp_mode(m);   /* 记住，断电重启后恢复 */
+                        ESP_LOGI(TAG, "按键按下 -> 显示方向: %s（已存入 NVS）",
+                                 stage5_mode_name(m));
                     } else if (s_pal_mode != s_keys[i].mode) {
                         s_pal_mode = s_keys[i].mode;
                         s_pal_dirty = true;
@@ -714,14 +807,22 @@ static void stage5_display_frame(const uint16_t *pixels)
 
     /* 按键改了显示状态：在本任务内统一处理。
      * 放在这里而不是按键任务里，是因为本任务独占 SPI，不会和图像刷屏打架。
-     *  - 旋转切换：两种布局的图像区互不覆盖，必须整屏清一次；
+     *  - 横竖布局切换：两种布局的图像区互不覆盖，必须整屏清一次；
+     *  - 同为横屏（0° ↔ 180°）：图像区相同，下一帧会完整覆盖，不用清屏；
      *  - 调色板切换：只需重建 LUT + 重画上方文字条。 */
-    if (s_rot_dirty) {
-        s_rot_dirty = false;
-        s_pal_dirty = false;               /* 整屏重画已包含调色板重建 */
-        stage5_init_palette();
-        ili9341_fill_screen(0x0000);
-        stage5_draw_mode_text(s_pal_mode);
+    if (s_mode_dirty) {
+        bool now_portrait = stage5_is_portrait_mode(s_disp_mode);
+
+        s_mode_dirty = false;
+        if (now_portrait != s_last_portrait) {
+            /* 横屏 ↔ 竖屏：图像区不同，必须全清，否则旧布局边缘会残留 */
+            s_last_portrait = now_portrait;
+            stage5_init_palette();
+            s_pal_dirty = false;
+            ili9341_fill_screen(0x0000);
+            stage5_draw_mode_text(s_pal_mode);
+        }
+        /* 横屏内部的 0° ↔ 180° 不需要处理：下一帧整块覆盖即可 */
     } else if (s_pal_dirty) {
         s_pal_dirty = false;
         stage5_init_palette();
@@ -776,26 +877,61 @@ static void stage5_display_frame(const uint16_t *pixels)
         }
     }
 
-    if (s_rotated) {
-        /* 旋转 90°：把已镜像的 160×120 索引图顺时针转成 120×160。
-         *   (x, y) -> (IMG_H-1-y, x)，目标宽 = IMG_H = 120。
-         * 放大倍数同样是 1.5：120×160 → 180×240，居中于 (30, 40)。 */
+    /* 5. 按当前显示方向变换索引图并上屏。
+     * s_indices 是已经做过 X 轴镜像的 160×120 图（宽×高）。
+     * 四种方向都是相对这张"正视图"的绝对变换，互不累积，所以循环 4 次后必然回到原样。 */
+    switch (s_disp_mode) {
+    case 1:
+        /* 顺时针 90°：源 (x,y) → 新 (119-y, x)。新宽=原高=120，新高=原宽=160 */
         for (int y = 0; y < IMG_H; y++) {
             const uint8_t *src = s_indices + (uint32_t)y * IMG_W;
             for (int x = 0; x < IMG_W; x++) {
-                s_rot_indices[(uint32_t)x * IMG_H + (IMG_H - 1 - y)] = src[x];
+                s_view_indices[(uint32_t)x * IMG_H + (IMG_H - 1 - y)] = src[x];
             }
         }
         LCD_ShowImage256Fit(LCD_ROT_X0, LCD_ROT_Y0,
-                            IMG_H, IMG_W,          /* 源 120x160 */
+                            IMG_H, IMG_W,           /* 源 120x160 */
                             DISP_ROT_W, DISP_ROT_H, /* 目标 180x240 */
-                            s_palette, s_rot_indices);
-    } else {
-        /* 横屏：源 160×120 → 240×180（方案 B，横向拉满，保持 4:3） */
+                            s_palette, s_view_indices);
+        break;
+
+    case 2:
+        /* 旋转 180°：源 (x,y) → 新 (159-x, 119-y)。尺寸不变 160×120 */
+        for (int y = 0; y < IMG_H; y++) {
+            const uint8_t *src = s_indices + (uint32_t)y * IMG_W;
+            uint8_t *dst = s_view_indices + (uint32_t)(IMG_H - 1 - y) * IMG_W;
+            for (int x = 0; x < IMG_W; x++) {
+                dst[IMG_W - 1 - x] = src[x];
+            }
+        }
         LCD_ShowImage256Fit(LCD_IMG_X0, LCD_IMG_Y0,
-                            IMG_W, IMG_H,          /* 源 160x120 */
-                            DISP_W, DISP_H,        /* 目标 240x180 */
+                            IMG_W, IMG_H,           /* 源 160x120 */
+                            DISP_W, DISP_H,         /* 目标 240x180 */
+                            s_palette, s_view_indices);
+        break;
+
+    case 3:
+        /* 逆时针 90°：源 (x,y) → 新 (y, 159-x)。新宽=原高=120，新高=原宽=160 */
+        for (int y = 0; y < IMG_H; y++) {
+            const uint8_t *src = s_indices + (uint32_t)y * IMG_W;
+            for (int x = 0; x < IMG_W; x++) {
+                s_view_indices[(uint32_t)(IMG_W - 1 - x) * IMG_H + y] = src[x];
+            }
+        }
+        LCD_ShowImage256Fit(LCD_ROT_X0, LCD_ROT_Y0,
+                            IMG_H, IMG_W,           /* 源 120x160 */
+                            DISP_ROT_W, DISP_ROT_H, /* 目标 180x240 */
+                            s_palette, s_view_indices);
+        break;
+
+    case 0:
+    default:
+        /* 原样：源 160×120 → 240×180（方案 B，横向拉满，保持 4:3） */
+        LCD_ShowImage256Fit(LCD_IMG_X0, LCD_IMG_Y0,
+                            IMG_W, IMG_H,           /* 源 160x120 */
+                            DISP_W, DISP_H,         /* 目标 240x180 */
                             s_palette, s_indices);
+        break;
     }
 }
 
@@ -1172,14 +1308,15 @@ static void stage5_probe_device(stage5_ctx_t *ctx, uint8_t dev_addr)
     ESP_LOGI(TAG, "摄像头参数: W=%" PRIu32 " H=%" PRIu32 " fps=%" PRIu32,
              width, height, fps);
 
-    /* 初始化屏幕，先清成黑色，后面只在图像区刷新 */
+    /* 初始化屏幕，先清成黑色，后面只在图像区刷新。
+     * 显示方向已在上电时从 NVS 恢复，这里按恢复后的方向决定文字放在哪。 */
     ili9341_init();
     ili9341_fill_screen(0x0000);
-    /* 在上方空白区画出当前模式名（默认「铁红」） */
-    s_rotated = false;
-    s_rot_dirty = false;
+    s_mode_dirty = false;
+    s_last_portrait = stage5_is_portrait_mode(s_disp_mode);
     stage5_draw_mode_text(s_pal_mode);
-    ESP_LOGI(TAG, "ILI9341 已清屏并显示模式名，图像区 %dx%d @ (%d,%d)，旋转后 %dx%d @ (%d,%d)",
+    ESP_LOGI(TAG, "ILI9341 已清屏，当前方向 %s；横屏 %dx%d @ (%d,%d)，竖屏 %dx%d @ (%d,%d)",
+             stage5_mode_name(s_disp_mode),
              DISP_W, DISP_H, LCD_IMG_X0, LCD_IMG_Y0,
              DISP_ROT_W, DISP_ROT_H, LCD_ROT_X0, LCD_ROT_Y0);
 
@@ -1346,6 +1483,10 @@ static void stage5_client_task(void *arg)
 void stage5_run(void)
 {
     ESP_LOGI(TAG, "创建阶段 5 客户端任务");
+
+    /* 先把上次的显示方向读出来：后面点屏时要按它决定图像区和文字位置 */
+    stage5_nvs_init();
+    stage5_load_disp_mode();
 
     /* 按键先初始化：不依赖 USB，摄像头没插也能响应 */
     stage5_keys_init();
