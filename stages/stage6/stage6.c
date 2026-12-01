@@ -188,6 +188,59 @@ static uint8_t s_indices[IMG_PIXELS];
 static uint8_t s_view_indices[IMG_PIXELS];  /* 按当前显示方向变换后的索引图 */
 static uint16_t s_palette[256];
 
+/* ============================================================================
+ * ★★★ 温度校准（总帅手动调整区）★★★
+ * ============================================================================
+ *
+ * 读数不准时改这里就够了，不用动别的地方。改完重新编译烧录即生效。
+ *
+ * ── 先搞清楚「不准」是哪一种 ────────────────────────────────────────────
+ *   先用不动手：开机看串口那行 "极值 max raw=XXXXX → XX.X℃"，raw 是探测器
+ *   原始计数，温度是由它查表算出来的。手靠近镜头时 raw 变、温度跟着变，说明
+ *   链路是通的，只是「raw → ℃」这一段需要修正——这种情况用下面的两点标定。
+ *
+ *   如果手靠近时 raw 几乎不变、温度也不变，那不是标定问题，是取流或 FFC 的问题，
+ *   改这里的数字没用，得回头查硬件。
+ *
+ * ── 方案 A：两点标定（推荐，能同时修好「偏移」和「斜率」）────────────────
+ *   个位十位都不对，说明不光偏了，斜率也不对，必须用两点。
+ *
+ *   步骤：
+ *     1. 保持 TEMP_CAL_ENABLE = 0，编译烧录，记住屏上读数是「没校准的原始值」。
+ *     2. 找一个温度已知的目标放镜头前。最容易搞的两个：
+ *          · 冰水混合物  =  0.0℃  （最准的免费基准）
+ *          · 体温计测过的手心/温水，比如 36.5℃
+ *        等数字稳定 3 秒再读。
+ *     3. 记下屏上显示多少 → 填 _DISP；记下真实多少 → 填 _REAL。
+ *     4. 换第二个温度差得远的目标，重复 2~3。两点温差最好 ≥ 10℃。
+ *     5. 把 TEMP_CAL_ENABLE 改成 1，重新烧录。读数就按你给的两点重新映射了。
+ *
+ *   单位统一是「0.1℃」：屏上显示 23.5 就填 235，显示 -3.2 就填 -32。
+ *   填反了不会烧坏东西，只是读数会跑偏，改回来重烧就行。
+ *
+ * ── 方案 B：只调偏移（只想整体平移几度时用）────────────────────────────
+ *   不动 TEMP_CAL_ENABLE，只改 TEMP_CAL_OFF。单位 0.1℃，想整体加 2℃ 就填 20。
+ *
+ * ── 两个都不灵怎么办 ────────────────────────────────────────────────────
+ *   两点标定后如果「低温准了高温不准」或反过来，说明真实曲线是弯的（非线性），
+ *   线性修不了。那要重扫温度表：改 tools/gen_temp_lut.py 后重跑，
+ *   具体步骤见 使用手册.md 7.6 节。别在这几个宏上硬凑。
+ * ========================================================================== */
+
+/* 0 = 不启用两点标定，显示原厂库算出的原始值；1 = 启用 */
+#define TEMP_CAL_ENABLE     0
+
+/* 第 1 个标定点：屏上显示 _DISP，实际是 _REAL（单位 0.1℃） */
+#define TEMP_CAL_P1_DISP    0
+#define TEMP_CAL_P1_REAL    0
+
+/* 第 2 个标定点：屏上显示 _DISP，实际是 _REAL（单位 0.1℃） */
+#define TEMP_CAL_P2_DISP    0
+#define TEMP_CAL_P2_REAL    0
+
+/* 单点偏移，单位 0.1℃。两点标定启用时也会再叠加这个值，一般留 0 */
+#define TEMP_CAL_OFF        0
+
 /* ---------------- 测温状态 ---------------- */
 
 /* 探测器（FPA）温度原始值，取自帧尾 +8。测温曲线依赖它：每 +1000 counts，
@@ -212,6 +265,65 @@ typedef struct {
 
 static temp_point_t s_pt_max;
 static temp_point_t s_pt_min;
+
+/* 两点标定算出来的线性映射：t_cal = P1_REAL + (t - P1_DISP) * num / den
+ * 编译期就把常量算好（除 gcd 防溢出），运行期只剩一次乘法和一次除法。 */
+static bool    s_cal_on;
+static int32_t s_cal_num;
+static int32_t s_cal_den;
+
+#if TEMP_CAL_ENABLE
+/* 只有启用两点标定时才用到，放在 #if 里避免「定义了没使用」的编译警告 */
+static int32_t stage6_gcd(int32_t a, int32_t b)
+{
+    if (a < 0) a = -a;
+    if (b < 0) b = -b;
+    while (b) {
+        int32_t t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+#endif
+
+static void stage6_cal_init(void)
+{
+    s_cal_on = false;
+    s_cal_num = 1;
+    s_cal_den = 1;
+
+#if TEMP_CAL_ENABLE
+    {
+        int32_t dd = (int32_t)TEMP_CAL_P2_DISP - (int32_t)TEMP_CAL_P1_DISP;
+        int32_t dr = (int32_t)TEMP_CAL_P2_REAL - (int32_t)TEMP_CAL_P1_REAL;
+
+        /* 两个标定点在屏上必须真的差得开，否则斜率会被读数抖动放大成天文数字。
+         * 门槛定 8.0℃（80 个 0.1℃ 单位）——这是噪声水平的几十倍，够安全。 */
+        if (dd >= 80 || dd <= -80) {
+            int32_t g = stage6_gcd(dr, dd);
+
+            if (g > 1) {
+                dr /= g;
+                dd /= g;
+            }
+            s_cal_num = dr;
+            s_cal_den = dd;
+            s_cal_on  = true;
+
+            ESP_LOGI(TAG, "两点标定已启用：屏上 %+.1f℃ → 实际 %+.1f℃，"
+                     "屏上 %+.1f℃ → 实际 %+.1f℃（斜率 %+.4f）",
+                     TEMP_CAL_P1_DISP / 10.0, TEMP_CAL_P1_REAL / 10.0,
+                     TEMP_CAL_P2_DISP / 10.0, TEMP_CAL_P2_REAL / 10.0,
+                     (double)dr / (double)dd);
+        } else {
+            ESP_LOGW(TAG, "两点标定被忽略：两个标定点在屏上只差 %.1f℃，"
+                     "至少要差 8.0℃ 才有意义",
+                     (double)dd / 10.0);
+        }
+    }
+#endif
+}
 
 /* ---------------- 温度换算 ---------------- */
 
@@ -272,11 +384,27 @@ static int32_t stage6_temp_mc(uint16_t raw, uint32_t fpa)
     return (num >= 0) ? ((num + den / 2) / den) : -((-num + den / 2) / den);
 }
 
-/* 0.01℃ → 0.1℃（四舍五入，负值向绝对值大的方向取整），并叠加校准偏移 */
+/* 0.01℃ → 0.1℃（四舍五入，负值向绝对值大的方向取整），再套校准 */
 static int32_t stage6_temp_tenths(int32_t mc)
 {
     int32_t t = (mc >= 0) ? ((mc + 5) / 10) : -((-mc + 5) / 10);
-    return t + s_temp_off_tenths;
+
+    /* 两点标定：把「屏上读数」重映射到「真实温度」。
+     * t_cal = P1_REAL + (t - P1_DISP) * (P2_REAL-P1_REAL) / (P2_DISP-P1_DISP) */
+    if (s_cal_on) {
+        int32_t num = (t - (int32_t)TEMP_CAL_P1_DISP) * s_cal_num;
+        int32_t den = s_cal_den;
+
+        /* 分母永远是正数，负斜率时把符号挪到分子，省得到处判方向 */
+        if (den < 0) {
+            den = -den;
+            num = -num;
+        }
+        t = (int32_t)TEMP_CAL_P1_REAL
+          + ((num >= 0) ? ((num + den / 2) / den) : -((-num + den / 2) / den));
+    }
+
+    return t + TEMP_CAL_OFF + s_temp_off_tenths;
 }
 
 /* 找全帧最热/最冷点。
@@ -774,8 +902,15 @@ static void stage6_draw_mode_text(pal_mode_t mode)
 
 /* ---------------- 温度标记绘制 ---------------- */
 
-#define TEMP_MAX_COLOR  0xF800   /* 最高温：红 */
-#define TEMP_MIN_COLOR  0x07FF   /* 最低温：青 */
+/* 标记颜色。
+ *
+ * 最高温原来用纯红 0xF800，实测在铁红调色板的紫红段几乎看不见——纯红的亮度
+ * 只有 53，而那一带背景亮度约 62，两者贴在一起。换成亮橙 0xFD20（亮度约 172），
+ * 在紫红、黑、深红背景上都跳得出来；最热点附近的亮黄背景由数字的黑色描边兜住。
+ * 想换回纯红就把 0xFD20 改回 0xF800；想要白字改 0xFFFF（但两个数字都白就分不清
+ * 哪个是最高哪个是最低，只剩十字颜色能区分）。 */
+#define TEMP_MAX_COLOR  0xFD20   /* 最高温：亮橙 */
+#define TEMP_MIN_COLOR  0x07FF   /* 最低温：青（本身亮度约 200，很清楚） */
 #define CROSS_ARM       9        /* 十字臂长（像素） */
 #define CROSS_GAP       3        /* 中心留空半径，避免挡住最热点本身 */
 #define LABEL_PAD       12       /* 数字与十字的间距 */
@@ -834,129 +969,233 @@ static int stage6_glyph_index(char c)
     }
 }
 
-/* 画十字标记。
+/* ============================================================================
+ * 温度标记：做成「掩模」交给 blit 跟图像一起发出去，不单独画
+ * ============================================================================
  *
- * 用两条 1px 线（横 + 竖）而不是四段臂：每次 fill_rect 都要重发一遍窗口命令，
- * 而 spi_device_transmit 的固定开销约 200µs，四段臂要多花 6 次事务。
- * 两条线在中心重叠，同色无所谓；1px 细线对最热点本身的遮挡可以忽略。
- * 四条臂分别 clamp 到图像区内——越界画到黑边上会残留，因为下一帧只重刷图像区。 */
-static void stage6_draw_cross(int sx, int sy, uint16_t color,
-                              uint16_t x0, uint16_t y0, uint16_t w, uint16_t h)
+ * 原来的做法是「先刷完整幅图，再 fill_rect 画十字，再开窗画数字」，带来两个毛病：
+ *   1. 画数字时字模里 bit=0 的像素也得写成黑色（SPI 开窗后必须写满整个矩形），
+ *      于是数字周围出现一整块黑方块，把热成像糊掉一大片；
+ *   2. 每画一次都要重发窗口命令，spi_device_transmit 固定开销约 200µs，
+ *      十字加两串数字合计 9ms，fps 从 15 压到 12。
+ *
+ * 现在先算好掩模（每像素 1 字节：0 透明 / 1 黑描边 / 2 前景色），刷图时在行缓冲里
+ * 就地覆写，两个毛病一起没了：掩模为 0 的像素保留原图像素（真透明），
+ * 也不再多花任何 SPI 事务——刷图那一次就把标记带出去了。
+ *
+ * 掩模静态分配，最长按 8 个字符算（"-12.3°C" 是 7 个），两处标记共约 6.6KB。 */
+
+#define OVL_MAX_CHARS   8
+#define OVL_LABEL_W     (OVL_MAX_CHARS * TGLYPH_W + 2)   /* +2 = 左右各 1px 描边 */
+#define OVL_LABEL_H     (TGLYPH_H + 2)                   /* +2 = 上下各 1px 描边 */
+#define OVL_CROSS_SZ    (CROSS_ARM * 2 + 1)
+
+static uint8_t s_ovl_label_mask[2][OVL_LABEL_W * OVL_LABEL_H];
+static uint8_t s_ovl_cross_mask[2][OVL_CROSS_SZ * OVL_CROSS_SZ];
+static lcd_overlay_t s_ovl[4];
+
+/* 生成十字掩模：正中一条横线 + 一条竖线。
+ * 不加描边——十字本身才 1px 宽，描边后变 3px，反而遮挡更多。 */
+static void stage6_mask_cross(uint8_t *mask)
 {
-    int xl = (int)x0, xr = (int)x0 + (int)w - 1;
-    int yt = (int)y0, yb = (int)y0 + (int)h - 1;
-    int l = sx - CROSS_ARM, r = sx + CROSS_ARM;
-    int t = sy - CROSS_ARM, b = sy + CROSS_ARM;
+    const int sz = OVL_CROSS_SZ;
+    const int c  = CROSS_ARM;
 
-    if (l < xl) l = xl;
-    if (r > xr) r = xr;
-    if (t < yt) t = yt;
-    if (b > yb) b = yb;
-
-    if (r >= l) {
-        ili9341_fill_rect((uint16_t)l, (uint16_t)sy, (uint16_t)(r - l + 1), 1, color);
-    }
-    if (b >= t) {
-        ili9341_fill_rect((uint16_t)sx, (uint16_t)t, 1, (uint16_t)(b - t + 1), color);
+    memset(mask, 0, (size_t)sz * sz);
+    for (int i = 0; i < sz; i++) {
+        mask[(uint32_t)c * sz + i] = 2;   /* 横线 */
+        mask[(uint32_t)i * sz + c] = 2;   /* 竖线 */
     }
 }
 
-/* 在标记旁画温度数字，格式 "23.5°C"。
- * 位置优先右上，越界自动翻到左侧/下方，并整体限制在图像区内（保证下一帧能被覆盖）。 */
-static void stage6_draw_temp_label(int sx, int sy, int32_t tenths, uint16_t color,
-                                   uint16_t x0, uint16_t y0, uint16_t w, uint16_t h,
-                                   int skip_if_near_x, int skip_if_near_y)
+/* 生成温度数字掩模：字符位填 2，再给它们的外围空白补一圈 1 当作描边。
+ * 没有这一圈描边，红字压在铁红调色板的亮黄背景上基本看不清。
+ * 输出尺寸 = 字符数*16+2 宽，20+2 高（给描边留出 1px 边）。 */
+static void stage6_mask_label(uint8_t *mask, const uint8_t *idx, int n,
+                              int *out_w, int *out_h)
 {
-    char txt[12];
-    int n, i, tw, th, tx, ty;
+    const int w = n * TGLYPH_W + 2;
+    const int h = TGLYPH_H + 2;
+    const int row_bytes = TGLYPH_W / 8;
 
-    n = stage6_fmt_temp(txt, tenths);
-    txt[n++] = (char)0xB0;
-    txt[n++] = 'C';
-    txt[n] = '\0';
+    memset(mask, 0, (size_t)w * h);
 
-    tw = n * TGLYPH_W;
-    th = TGLYPH_H;
-
-    /* 避开另一个标记：两者靠太近时把数字往反方向推 */
-    tx = sx + LABEL_PAD;
-    ty = sy - LABEL_PAD - th;
-    if (skip_if_near_x >= 0 && skip_if_near_y >= 0) {
-        if (abs(tx - skip_if_near_x) < tw && abs(ty - skip_if_near_y) < th) {
-            ty = sy + LABEL_PAD;
+    /* 1. 把字模位填进去，整体偏移 (1,1)，给描边留位置 */
+    for (int k = 0; k < n; k++) {
+        const uint8_t *g = s_temp_glyphs[idx[k]];
+        for (int r = 0; r < TGLYPH_H; r++) {
+            const uint8_t *src = g + (uint32_t)r * row_bytes;
+            uint8_t *dst = mask + (uint32_t)(r + 1) * w + 1 + (uint32_t)k * TGLYPH_W;
+            for (int i = 0; i < TGLYPH_W; i++) {
+                if ((src[i >> 3] >> (7 - (i & 7))) & 1u) {
+                    dst[i] = 2;
+                }
+            }
         }
     }
 
-    if (tx + tw > (int)x0 + (int)w) {
-        tx = sx - LABEL_PAD - tw;          /* 右边放不下，翻到左边 */
+    /* 2. 描边：值为 0 且 8 邻域里有 2 的位置先标 3，扫完统一改成 1。
+     *    分两遍是为了不让自己刚写下的描边影响后面的邻域判断（3 不等于 2，天然无关）。 */
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++) {
+            if (mask[(uint32_t)y * w + x] != 0) {
+                continue;
+            }
+            bool near = false;
+            for (int dy = -1; dy <= 1 && !near; dy++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    int ny = y + dy, nx = x + dx;
+                    if (ny < 0 || ny >= h || nx < 0 || nx >= w) {
+                        continue;
+                    }
+                    if (mask[(uint32_t)ny * w + nx] == 2) {
+                        near = true;
+                        break;
+                    }
+                }
+            }
+            if (near) {
+                mask[(uint32_t)y * w + x] = 3;
+            }
+        }
+    }
+    for (int i = 0; i < w * h; i++) {
+        if (mask[i] == 3) {
+            mask[i] = 1;
+        }
+    }
+
+    *out_w = w;
+    *out_h = h;
+}
+
+/* 把文字块摆在十字旁边：默认右上，越界自动翻到左边/下面，最后整体夹进图像区。
+ * 必须夹在图像区内，因为图像区外不会被下一帧重画，标记留在那儿会一直残留。 */
+static void stage6_place_label(int sx, int sy, int mw, int mh,
+                               uint16_t x0, uint16_t y0, uint16_t w, uint16_t h,
+                               int skip_x, int skip_y,
+                               int *out_x, int *out_y)
+{
+    /* 文字本体想落在 (sx+LABEL_PAD, sy-LABEL_PAD-20)，掩模比本体大 1px 边，所以各减 1 */
+    int tx = sx + LABEL_PAD - 1;
+    int ty = sy - LABEL_PAD - TGLYPH_H - 1;
+
+    /* 避开另一个标记：两者靠太近时把这串数字推到十字下方 */
+    if (skip_x >= 0 && skip_y >= 0) {
+        if (abs(tx - skip_x) < mw && abs(ty - skip_y) < mh) {
+            ty = sy + LABEL_PAD - 1;
+        }
+    }
+
+    if (tx + mw > (int)x0 + (int)w) {
+        tx = sx - LABEL_PAD - mw + 1;      /* 右边放不下，翻到左边 */
     }
     if (tx < (int)x0) {
         tx = (int)x0;
     }
     if (ty < (int)y0) {
-        ty = sy + LABEL_PAD;               /* 上面放不下，翻到下面 */
+        ty = sy + LABEL_PAD - 1;           /* 上面放不下，翻到下面 */
     }
-    if (ty + th > (int)y0 + (int)h) {
-        ty = (int)y0 + (int)h - th;
+    if (ty + mh > (int)y0 + (int)h) {
+        ty = (int)y0 + (int)h - mh;
     }
     if (ty < (int)y0) {
         ty = (int)y0;
     }
 
-    /* 不额外铺黑底：LCD_DrawGlyphRun 以 bg 色填满每个字符单元，
-     * 6 个字符连起来已等价于一块黑底。单独再 fill_rect 一次要多发 4KB SPI。 */
+    *out_x = tx;
+    *out_y = ty;
+}
 
-    /* 一次开窗把整串数字发完（而不是逐字符调用），把 6 次窗口命令压成 1 次 */
-    {
-        uint8_t idx[TGLYPH_COUNT];
-        uint8_t cnt = 0;
 
-        for (i = 0; i < n && cnt < TGLYPH_COUNT; i++) {
-            int gi = stage6_glyph_index(txt[i]);
-            if (gi >= 0) {
-                idx[cnt++] = (uint8_t)gi;
-            }
-        }
-        if (cnt) {
-            LCD_DrawGlyphRun((uint16_t)tx, (uint16_t)ty, cnt,
-                             (const uint8_t *)s_temp_glyphs, TGLYPH_BYTES,
-                             idx, TGLYPH_W, TGLYPH_H, color, 0x0000);
+/* 已经填了几个掩模（最多 4：两处极值 × 十字+数字） */
+static uint8_t s_ovl_len;
+
+/* 把一处极值做成「十字 + 数字」两个掩模，追加进 s_ovl[]。
+ * mi 是掩模数组下标（0=最高温，1=最低温），避免两处互相踩。 */
+static void stage6_add_marker(int mi, int sx, int sy, int32_t tenths, uint16_t color,
+                              uint16_t x0, uint16_t y0, uint16_t w, uint16_t h,
+                              int skip_x, int skip_y)
+{
+    char txt[12];
+    uint8_t idx[OVL_MAX_CHARS];
+    int n, nc = 0, mw, mh, tx, ty;
+
+    if (mi < 0 || mi > 1) {
+        return;
+    }
+
+    /* ---- 十字：中心对准热点，坐标允许为负，越界部分由 blit 自然裁掉 ---- */
+    if (s_ovl_len < 4) {
+        stage6_mask_cross(s_ovl_cross_mask[mi]);
+        s_ovl[s_ovl_len].x = (int16_t)(sx - CROSS_ARM);
+        s_ovl[s_ovl_len].y = (int16_t)(sy - CROSS_ARM);
+        s_ovl[s_ovl_len].w = OVL_CROSS_SZ;
+        s_ovl[s_ovl_len].h = OVL_CROSS_SZ;
+        s_ovl[s_ovl_len].mask = s_ovl_cross_mask[mi];
+        s_ovl[s_ovl_len].fg = color;
+        s_ovl_len++;
+    }
+
+    /* ---- 数字："23.5°C" ---- */
+    n = stage6_fmt_temp(txt, tenths);
+    txt[n++] = (char)0xB0;                 /* ° */
+    txt[n++] = 'C';
+    txt[n] = '\0';
+    for (int i = 0; i < n && nc < OVL_MAX_CHARS; i++) {
+        int gi = stage6_glyph_index(txt[i]);
+        if (gi >= 0) {
+            idx[nc++] = (uint8_t)gi;
         }
     }
+    if (nc == 0 || s_ovl_len >= 4) {
+        return;
+    }
+
+    stage6_mask_label(s_ovl_label_mask[mi], idx, nc, &mw, &mh);
+    stage6_place_label(sx, sy, mw, mh, x0, y0, w, h, skip_x, skip_y, &tx, &ty);
+
+    s_ovl[s_ovl_len].x = (int16_t)tx;
+    s_ovl[s_ovl_len].y = (int16_t)ty;
+    s_ovl[s_ovl_len].w = (uint16_t)mw;
+    s_ovl[s_ovl_len].h = (uint16_t)mh;
+    s_ovl[s_ovl_len].mask = s_ovl_label_mask[mi];
+    s_ovl[s_ovl_len].fg = color;
+    s_ovl_len++;
 }
 
 /* 把最高/最低温完整画一遍（十字 + 数字） */
-static void stage6_draw_temp_overlay(void)
+static uint8_t stage6_build_overlay(void)
 {
     uint16_t x0, y0, w, h;
     int smx, smy, snx, sny;
 
+    s_ovl_len = 0;
+
     if (!s_pt_max.valid || !s_pt_min.valid) {
-        return;
+        return 0;
     }
-    /* FFC 未完成时读数不可信，先不标 */
+    /* FFC 未完成时读数不可信，先不标（否则开机头两秒会显示 -3℃ / 48℃ 这种假数） */
     if (!s_temp_ready) {
-        return;
+        return 0;
     }
 
     stage6_image_rect(&x0, &y0, &w, &h);
     stage6_frame_to_screen(s_pt_max.x, s_pt_max.y, &smx, &smy);
     stage6_frame_to_screen(s_pt_min.x, s_pt_min.y, &snx, &sny);
 
-    /* 两个极值几乎重合（画面均匀）时只标最高，否则数字会叠在一起 */
+    /* 两个极值几乎重合（画面均匀）时只标最高，否则两串数字会叠在一起 */
     bool apart = (abs(smx - snx) > 34) || (abs(smy - sny) > 34);
 
-    stage6_draw_cross(smx, smy, TEMP_MAX_COLOR, x0, y0, w, h);
-    stage6_draw_temp_label(smx, smy, stage6_temp_tenths(s_pt_max.mc), TEMP_MAX_COLOR,
-                           x0, y0, w, h, apart ? snx : -1, apart ? sny : -1);
-
+    stage6_add_marker(0, smx, smy, stage6_temp_tenths(s_pt_max.mc), TEMP_MAX_COLOR,
+                      x0, y0, w, h, apart ? snx : -1, apart ? sny : -1);
     if (apart) {
-        stage6_draw_cross(snx, sny, TEMP_MIN_COLOR, x0, y0, w, h);
-        stage6_draw_temp_label(snx, sny, stage6_temp_tenths(s_pt_min.mc), TEMP_MIN_COLOR,
-                               x0, y0, w, h, smx, smy);
+        stage6_add_marker(1, snx, sny, stage6_temp_tenths(s_pt_min.mc), TEMP_MIN_COLOR,
+                          x0, y0, w, h, smx, smy);
     }
 
-    /* 极值诊断日志：每 150 次刷新打一条，方便核对读数是否跟随场景变化 */
+    /* 极值诊断日志：每 150 次刷新打一条，方便核对读数是否跟随场景变化。
+     * 校准不准时就看这一行——raw 是探测器原始计数，温度是由它查表算出来的。 */
     {
         static uint32_t ovl_logged;
         if (ovl_logged < 10u || (ovl_logged % 150u) == 0u) {
@@ -970,6 +1209,8 @@ static void stage6_draw_temp_overlay(void)
                      s_fpa_raw);
         }
     }
+
+    return s_ovl_len;
 }
 
 /* ---------------- 四按键：三套调色板 + 旋转 90° ---------------- */
@@ -1303,7 +1544,34 @@ static void stage6_display_frame(const uint16_t *pixels)
         }
     }
 
-    /* 5. 按当前显示方向变换索引图并上屏。
+    /* 5. 先找最热/最冷点，并把十字与温度数字做成叠加掩模。
+     *
+     * 顺序放在刷图之前：标记现在是跟图像同一批 SPI 数据发出去的（见
+     * ili9341.h 的 lcd_overlay_t 说明），所以必须先准备好掩模。
+     * 这样既不会出现数字背后的黑方块，也不再额外发窗口命令。
+     * 极值在"送入显示的这张图"上找——FFC 完成前是 raw，之后是校正帧，和眼睛看到的一致。 */
+    uint8_t ovl_cnt = 0;
+    {
+        int64_t t0 = esp_timer_get_time();
+        stage6_find_extremes(pixels, s_fpa_raw);
+        int64_t t1 = esp_timer_get_time();
+        ovl_cnt = stage6_build_overlay();
+        int64_t t2 = esp_timer_get_time();
+
+        /* 掩模数量一变就打一条——开机 FFC 未完成时是 0，校正完成后应该变成 2 或 4
+         * （2 = 两个极值靠太近只标最高，4 = 各标了十字+数字）。
+         * 这条日志是判断叠加有没有生效最快的入口。 */
+        static uint8_t last_cnt = 0xFF;
+        if (ovl_cnt != last_cnt) {
+            last_cnt = ovl_cnt;
+            ESP_LOGI(TAG, "叠加掩模数量 = %u（%s），耗时：找极值 %" PRId64 " ms，准备标记 %" PRId64 " ms",
+                     (unsigned)ovl_cnt,
+                     ovl_cnt == 0 ? "FFC 未完成或极值无效，暂不标注" : "已生效",
+                     (t1 - t0) / 1000, (t2 - t1) / 1000);
+        }
+    }
+
+    /* 6. 按当前显示方向变换索引图，带标记一次性上屏。
      * s_indices 是已经做过 X 轴镜像的 160×120 图（宽×高）。
      * 四种方向都是相对这张"正视图"的绝对变换，互不累积，所以循环 4 次后必然回到原样。 */
     switch (s_disp_mode) {
@@ -1315,10 +1583,10 @@ static void stage6_display_frame(const uint16_t *pixels)
                 s_view_indices[(uint32_t)x * IMG_H + (IMG_H - 1 - y)] = src[x];
             }
         }
-        LCD_ShowImage256Fit(LCD_ROT_X0, LCD_ROT_Y0,
-                            IMG_H, IMG_W,           /* 源 120x160 */
-                            DISP_ROT_W, DISP_ROT_H, /* 目标 180x240 */
-                            s_palette, s_view_indices);
+        LCD_ShowImage256FitOverlay(LCD_ROT_X0, LCD_ROT_Y0,
+                                   IMG_H, IMG_W,           /* 源 120x160 */
+                                   DISP_ROT_W, DISP_ROT_H, /* 目标 180x240 */
+                                   s_palette, s_view_indices, s_ovl, ovl_cnt);
         break;
 
     case 2:
@@ -1330,10 +1598,10 @@ static void stage6_display_frame(const uint16_t *pixels)
                 dst[IMG_W - 1 - x] = src[x];
             }
         }
-        LCD_ShowImage256Fit(LCD_IMG_X0, LCD_IMG_Y0,
-                            IMG_W, IMG_H,           /* 源 160x120 */
-                            DISP_W, DISP_H,         /* 目标 240x180 */
-                            s_palette, s_view_indices);
+        LCD_ShowImage256FitOverlay(LCD_IMG_X0, LCD_IMG_Y0,
+                                   IMG_W, IMG_H,           /* 源 160x120 */
+                                   DISP_W, DISP_H,         /* 目标 240x180 */
+                                   s_palette, s_view_indices, s_ovl, ovl_cnt);
         break;
 
     case 3:
@@ -1344,40 +1612,20 @@ static void stage6_display_frame(const uint16_t *pixels)
                 s_view_indices[(uint32_t)(IMG_W - 1 - x) * IMG_H + y] = src[x];
             }
         }
-        LCD_ShowImage256Fit(LCD_ROT_X0, LCD_ROT_Y0,
-                            IMG_H, IMG_W,           /* 源 120x160 */
-                            DISP_ROT_W, DISP_ROT_H, /* 目标 180x240 */
-                            s_palette, s_view_indices);
+        LCD_ShowImage256FitOverlay(LCD_ROT_X0, LCD_ROT_Y0,
+                                   IMG_H, IMG_W,           /* 源 120x160 */
+                                   DISP_ROT_W, DISP_ROT_H, /* 目标 180x240 */
+                                   s_palette, s_view_indices, s_ovl, ovl_cnt);
         break;
 
     case 0:
     default:
         /* 原样：源 160×120 → 240×180（方案 B，横向拉满，保持 4:3） */
-        LCD_ShowImage256Fit(LCD_IMG_X0, LCD_IMG_Y0,
-                            IMG_W, IMG_H,           /* 源 160x120 */
-                            DISP_W, DISP_H,         /* 目标 240x180 */
-                            s_palette, s_indices);
+        LCD_ShowImage256FitOverlay(LCD_IMG_X0, LCD_IMG_Y0,
+                                   IMG_W, IMG_H,           /* 源 160x120 */
+                                   DISP_W, DISP_H,         /* 目标 240x180 */
+                                   s_palette, s_indices, s_ovl, ovl_cnt);
         break;
-    }
-
-    /* 6. 找最热/最冷点并在图上叠加十字 + 温度数字。
-     *
-     * 顺序必须在整幅图像刷完之后：图像每帧整块重画，会自然擦掉上一帧的标记，
-     * 所以不需要额外保存/恢复标记区域的旧像素。
-     * 极值在"送入显示的这张图"上找——FFC 完成前是 raw，之后是校正帧，和眼睛看到的一致。 */
-    {
-        int64_t t0 = esp_timer_get_time();
-        stage6_find_extremes(pixels, s_fpa_raw);
-        int64_t t1 = esp_timer_get_time();
-        stage6_draw_temp_overlay();
-        int64_t t2 = esp_timer_get_time();
-
-        static uint32_t tm_logged;
-        if (tm_logged < 5u) {
-            tm_logged++;
-            ESP_LOGI(TAG, "耗时：找极值 %" PRId64 " ms，画标记 %" PRId64 " ms",
-                     (t1 - t0) / 1000, (t2 - t1) / 1000);
-        }
     }
 }
 
@@ -1961,6 +2209,7 @@ void stage6_run(void)
     stage6_nvs_init();
     stage6_load_disp_mode();
     stage6_load_temp_offset();
+    stage6_cal_init();          /* 两点标定参数（编译期常量），必须在任何温度换算之前 */
 
     /* 按键先初始化：不依赖 USB，摄像头没插也能响应 */
     stage6_keys_init();

@@ -73,4 +73,47 @@ void LCD_DrawGlyphRun(uint16_t x, uint16_t y, uint16_t n,
                       const uint8_t *indices, uint16_t gw, uint16_t gh,
                       uint16_t fg, uint16_t bg);
 
+/* ============================================================================
+ * 透明叠加层 —— 在图像之上标注，但不遮挡图像
+ * ============================================================================
+ *
+ * 为什么需要它：LCD_DrawGlyphRun / LCD_DrawBitmap1bpp 画每个字符时必须把字模里
+ * bit=0 的像素也写成 bg 色（SPI 开窗后不能跳过像素，必须逐点写满整个矩形），
+ * 于是数字周围出现一整块黑色方块，把热成像图像糊掉一大片。
+ *
+ * 读回屏幕像素再合成这条路走不通：ILI9341 要读显存得用 0x2E，而且本模块 MISO
+ * 没接，读回来全是 0xFF。
+ *
+ * 所以改成「跟图像一起发出去」：把要叠的内容先做成一张掩模交给 blit，
+ * blit 拼完每一行的 RGB565 数据后，就地在行缓冲里覆写掩模标记的像素，
+ * 然后整行一次 SPI 发走。好处：
+ *   1. 掩模为 0 的像素完全保留原图像素 —— 真透明，不留任何底色；
+ *   2. 不额外发窗口命令，SPI 事务数与不带叠加时完全相同，帧率不降反升
+ *      （省掉了原来「刷完图再单独画标记」那一轮开窗）。
+ *
+ * 掩模每像素 1 字节，取值：
+ *   0 = 透明，保留原图像素
+ *   1 = 描边色（固定黑色），用于给数字/十字勾一圈 1px 轮廓，
+ *       否则红色数字压在铁红调色板的亮黄背景上根本看不清
+ *   2 = 前景色（由 lcd_overlay_t.fg 指定）
+ *
+ * 坐标 x/y 是**屏幕绝对坐标**，与图像缩放无关；blit 时按行求交集，
+ * 落在图像区外的部分自动忽略（本来也画不到那儿）。
+ */
+typedef struct {
+    int16_t x, y;             /* 屏幕绝对坐标（左上角）。允许为负——越界部分自动被裁掉 */
+    uint16_t w, h;            /* 掩模尺寸 */
+    const uint8_t *mask;      /* w*h 字节，取值见上 */
+    uint16_t fg;              /* 掩模值 2 对应的颜色 */
+} lcd_overlay_t;
+
+/* 显示一张索引图（8bpp，最近邻缩放），并把 ovl 里的叠加层一并合成进去。
+ * 语义与 LCD_ShowImage256Fit 完全一致，只是多了一个叠加层的出口。
+ * ovl 传 NULL 或 cnt 传 0 时等价于 LCD_ShowImage256Fit。 */
+void LCD_ShowImage256FitOverlay(uint16_t x, uint16_t y,
+                                uint16_t sw, uint16_t sh,
+                                uint16_t dw, uint16_t dh,
+                                const uint16_t *palette, const uint8_t *indices,
+                                const lcd_overlay_t *ovl, uint8_t cnt);
+
 #endif

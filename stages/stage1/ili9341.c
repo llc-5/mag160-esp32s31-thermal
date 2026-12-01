@@ -205,11 +205,72 @@ void ili9341_draw_row(uint16_t x, uint16_t y, uint16_t w, const uint8_t *be_byte
  * ========================================================================== */
 static uint8_t s_blit_line[LCD_WIDTH * 2];   /* 480 字节，整行 RGB565 字节流 */
 
+/* 把叠加层合成进已经填好的行缓冲。
+ * scr_x / scr_y 是本行第一个像素的屏幕绝对坐标，line_w 是本行像素数。
+ * 返回值仅用于调试，可忽略。
+ *
+ * 只改掩模标记的像素，其余原样保留——这就是「透明」的全部秘密。 */
+static void blit_apply_overlay(uint8_t *line, uint16_t scr_x, uint16_t scr_y,
+                               uint16_t line_w,
+                               const lcd_overlay_t *ovl, uint8_t cnt)
+{
+    uint8_t k;
+
+    for (k = 0; k < cnt; k++) {
+        const lcd_overlay_t *o = &ovl[k];
+        int32_t dy;
+        int32_t from, to;
+        const uint8_t *mrow;
+        int32_t sx;
+
+        if (o->mask == NULL || o->w == 0 || o->h == 0) {
+            continue;
+        }
+
+        dy = (int32_t)scr_y - (int32_t)o->y;
+        if (dy < 0 || dy >= (int32_t)o->h) {
+            continue;
+        }
+
+        /* 求掩模本行与本行像素区间 [scr_x, scr_x+line_w) 的交集 */
+        from = (int32_t)o->x;
+        to   = (int32_t)o->x + (int32_t)o->w;
+        if (from < (int32_t)scr_x) {
+            from = (int32_t)scr_x;
+        }
+        if (to > (int32_t)scr_x + (int32_t)line_w) {
+            to = (int32_t)scr_x + (int32_t)line_w;
+        }
+        if (from >= to) {
+            continue;
+        }
+
+        mrow = o->mask + (uint32_t)dy * o->w;
+        for (sx = from; sx < to; sx++) {
+            uint8_t m = mrow[sx - (int32_t)o->x];
+            uint16_t c;
+            uint16_t i;
+
+            if (m == 1) {
+                c = 0x0000;               /* 描边：黑 */
+            } else if (m == 2) {
+                c = o->fg;                /* 前景：红 / 青 */
+            } else {
+                continue;                 /* 0 = 透明，保留原图像素 */
+            }
+            i = (uint16_t)(sx - (int32_t)scr_x);
+            line[i * 2]     = (uint8_t)(c >> 8);
+            line[i * 2 + 1] = (uint8_t)(c & 0xFF);
+        }
+    }
+}
+
 static void blit_indexed(uint16_t x, uint16_t y,
                          uint16_t sw, uint16_t sh,
                          uint16_t dw, uint16_t dh,
                          const uint16_t *palette,
-                         const uint8_t *idx, uint8_t bpp)
+                         const uint8_t *idx, uint8_t bpp,
+                         const lcd_overlay_t *ovl, uint8_t ovl_cnt)
 {
     uint16_t r, i;
     uint8_t  cmd = 0x2C;
@@ -298,6 +359,12 @@ static void blit_indexed(uint16_t x, uint16_t y,
                 }
             }
         }
+        /* 叠加层就地合成：只覆写掩模标记的像素，其余保持图像原样。
+         * 放在 spi_tx 之前、行缓冲填完之后，所以文字/十字是跟图像同一批数据发出去的，
+         * 不额外占任何 SPI 事务。 */
+        if (ovl_cnt > 0 && ovl != NULL) {
+            blit_apply_overlay(s_blit_line, x, (uint16_t)(y + r), dw, ovl, ovl_cnt);
+        }
         spi_tx(s_blit_line, (uint32_t)dw * 2);
     }
 
@@ -308,7 +375,7 @@ void LCD_ShowImage256(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                       const uint16_t *palette, const uint8_t *indices)
 {
     /* 8bpp：1 像素 1 字节，源图与屏上 1:1 */
-    blit_indexed(x, y, w, h, w, h, palette, indices, 8);
+    blit_indexed(x, y, w, h, w, h, palette, indices, 8, NULL, 0);
 }
 
 void LCD_ShowImage256Fit(uint16_t x, uint16_t y,
@@ -317,14 +384,24 @@ void LCD_ShowImage256Fit(uint16_t x, uint16_t y,
                          const uint16_t *palette, const uint8_t *indices)
 {
     /* 8bpp + 最近邻缩放 */
-    blit_indexed(x, y, sw, sh, dw, dh, palette, indices, 8);
+    blit_indexed(x, y, sw, sh, dw, dh, palette, indices, 8, NULL, 0);
+}
+
+void LCD_ShowImage256FitOverlay(uint16_t x, uint16_t y,
+                                uint16_t sw, uint16_t sh,
+                                uint16_t dw, uint16_t dh,
+                                const uint16_t *palette, const uint8_t *indices,
+                                const lcd_overlay_t *ovl, uint8_t cnt)
+{
+    /* 与 LCD_ShowImage256Fit 完全相同，只是把叠加层一并合成进同一批 SPI 数据 */
+    blit_indexed(x, y, sw, sh, dw, dh, palette, indices, 8, ovl, cnt);
 }
 
 void LCD_ShowPacked(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
                     const uint16_t *palette, const uint8_t *packed, uint8_t bpp)
 {
     /* 位打包，源图与屏上 1:1（视频逐帧走这里） */
-    blit_indexed(x, y, w, h, w, h, palette, packed, bpp);
+    blit_indexed(x, y, w, h, w, h, palette, packed, bpp, NULL, 0);
 }
 
 void LCD_DrawBitmap1bpp(uint16_t x, uint16_t y, uint16_t w, uint16_t h,
