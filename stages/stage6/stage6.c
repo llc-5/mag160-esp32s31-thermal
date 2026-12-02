@@ -53,6 +53,7 @@
 #include "stage6.h"
 #include "temp_lut.h"
 #include "temp_glyphs.h"
+#include "msg_glyphs.h"
 
 static const char *TAG = "STAGE6";
 
@@ -248,13 +249,20 @@ static uint16_t s_palette[256];
 
 /* 单点偏移，单位 0.1℃。两点标定启用时也会再叠加这个值，一般留 0。
  *
- * 当前值 -25 的由来：2026-12-02 总帅实测，读数比正常温度高 2~3℃，取中间值 2.5℃。
- * 只偏不斜（不同温度下偏差同向）就是纯偏移，用这一项修最省事。
+ * 当前 +15（+1.5℃）的由来：2026-12-02 实测，40.0℃ 的水在屏上显示 38.5℃，偏低 1.5℃。
  *
- * 为什么偏：这条链路用的是库的默认系数 a=128 而不是本机出厂标定值
- * （见上面「为什么读数需要校准」和 README.md 的「温度校准」一节），
- * PC 端拿 0.42 补了一部分，剩下的就是这 2~3℃。 */
-#define TEMP_CAL_OFF        -25
+ * 历史教训（别再重复）：
+ *   - 曾经填过 -25（-2.5℃），依据是"读数偏高 2~3℃"。那个判断是错的——
+ *     高出来的部分是**边缘伪影**造成的（最高温标记钉在 (6,6)/(6,112)，读的是探测器
+ *     边缘异常区，不是真实目标）。把 MARGIN 从 6 改到 14 排除伪影后，真实读数是偏低。
+ *   - 所以：读数偏了多少，必须在**标记正确落在目标上**之后才测，否则数字没意义。 */
+#define TEMP_CAL_OFF        15
+
+/* 标定辅助：1 = 串口每约 3 秒打一条极值温度（方便一边测冰水一边看读数稳没稳）；
+ * 0 = 恢复成每约 30 秒一条。
+ *
+ * 注意：它是编译期常量，改完要重新烧录。标定结束后记得改回 0，否则日志刷屏。 */
+#define TEMP_CAL_LOG_FAST   1
 
 /* ---------------- 测温状态 ---------------- */
 
@@ -438,14 +446,19 @@ static void stage6_find_extremes(const uint16_t *img, uint32_t fpa)
     int maxx = IMG_W / 2, maxy = IMG_H / 2;
     int minx = IMG_W / 2, miny = IMG_H / 2;
 
-    /* 为什么要裁掉最外 6 圈：实测画面四角存在成片的非均匀区，
+    /* 为什么要裁边：实测画面四角存在成片的非均匀区，
      * 开机时左上角 (4,4) 会稳定读出 raw=13398（约 -3℃）、右下 (156,116) 读出 42575（约 48℃），
      * 而真实场景只有 raw 29000~30300（20~25℃）。这些是探测器边缘的无效区，
      * 不裁的话标记会永远钉在角落上，读数毫无意义。
      *
+     * ⚠️ 2026-12-02 从 6 改成 14：总帅反馈「手心显示 25.4℃」，而手心实际 33~35℃。
+     *    查串口日志发现 max 位置一直在 (6,112) 和 (6,6) 之间跳——那正好是 MARGIN=6
+     *    裁完后的第一条线。说明边缘伪影比 6 圈更深，伪影 raw 压过了真实的热源，
+     *    标记指着边缘而不是手心。加大到 14 圈把这段异常区让出去。
+     *
      * 为什么同时做孤立坏点过滤：块均值能压住单个坏点，但如果周围 8 个邻居也偏低就是成片区，
-     * 均值照样被拉走。这里再比一次"中心 vs 3×3 均值"，差距超过 600 counts（约 150℃）直接跳过。 */
-    const int MARGIN = 6;
+     * 均值照样被拉走。这里再比一次"中心 vs 3×3 均值"，差距超过 DIFF_LIMIT 直接跳过。 */
+    const int MARGIN = 14;
     const int DIFF_LIMIT = 600;
 
     /* x/y 步长取 2：采样点从 19200 降到约 4300，CPU 开销降四倍，位置误差 2 个源像素
@@ -757,6 +770,7 @@ static volatile bool s_pal_dirty;     /* 切换后置位，显示任务下一帧
 static volatile uint8_t s_disp_mode;      /* 0..3 */
 static volatile bool    s_mode_dirty;     /* 变了，显示任务下一帧按新方向重排 */
 static bool             s_last_portrait;  /* 上一次是不是竖屏，用于判断要不要全清 */
+static bool             s_lcd_ready;      /* 屏是否已初始化：开机点屏一次，接设备后不重复初始化 */
 
 /* 当前 mode 是否为竖屏（90° / 270°） */
 static bool stage6_is_portrait_mode(uint8_t mode)
@@ -946,10 +960,46 @@ static void stage6_image_rect(uint16_t *x0, uint16_t *y0, uint16_t *w, uint16_t 
     }
 }
 
+/* ---------------- 无设备提示 ---------------- */
+
+/* 没检测到摄像头时，在屏幕正中显示「无设备 / 请插入设备」。
+ *
+ * 画在**图像区中心**：摄像头一接上就开始整块刷图，这块区域会被图像直接覆盖，
+ * 不需要再写清除逻辑——省掉一次全屏重绘。
+ *
+ * 分两行而不是一行 8 个字：一行要 8×24=192px，而竖屏图像区只有 180px 宽，放不下。
+ * 拆成「无设备」(3 字 = 72px) 和「请插入设备」(5 字 = 120px)，横竖屏都安全。
+ *
+ * 白色字：黑底上最醒目，也避开铁红调色板里红/青的语义（那是最高/最低温的颜色）。 */
+static void stage6_screen_no_device(void)
+{
+    uint16_t x0, y0, w, h;
+    const int lh = MSG_GLYPH_H;
+    const int gap = 8;
+    int ty, tx;
+
+    stage6_image_rect(&x0, &y0, &w, &h);
+
+    /* 整屏清黑：运行中拔出摄像头时画面还留着最后一帧，
+     * 不清掉的话文字会压在热成像上，看不清。 */
+    ili9341_fill_screen(0x0000);
+
+    ty = (int)y0 + ((int)h - (lh * 2 + gap)) / 2;
+
+    tx = (int)x0 + ((int)w - MSG_LINE1_LEN * MSG_GLYPH_W) / 2;
+    LCD_DrawGlyphRun((uint16_t)tx, (uint16_t)ty, MSG_LINE1_LEN,
+                     (const uint8_t *)s_msg_glyphs, MSG_GLYPH_BYTES,
+                     s_msg_line1, MSG_GLYPH_W, MSG_GLYPH_H, 0xFFFF, 0x0000);
+
+    tx = (int)x0 + ((int)w - MSG_LINE2_LEN * MSG_GLYPH_W) / 2;
+    LCD_DrawGlyphRun((uint16_t)tx, (uint16_t)(ty + lh + gap), MSG_LINE2_LEN,
+                     (const uint8_t *)s_msg_glyphs, MSG_GLYPH_BYTES,
+                     s_msg_line2, MSG_GLYPH_W, MSG_GLYPH_H, 0xFFFF, 0x0000);
+}
+
 /* 帧坐标 (fx, fy) → 屏幕坐标。
  * 先做 X 轴镜像（与归一化时 dst[IMG_W-1-x] 一致），再套显示方向变换，最后放大 1.5 倍。
- * 四种方向的公式必须和 stage6_display_frame() 里的 switch 严格对应，否则标记会跑偏。 */
-static void stage6_frame_to_screen(int fx, int fy, int *sx, int *sy)
+ * 四种方向的公式必须和 stage6_display_frame() 里的 switch 严格对应，否则标记会跑偏。 */static void stage6_frame_to_screen(int fx, int fy, int *sx, int *sy)
 {
     int ix = IMG_W - 1 - fx;          /* X 轴镜像 */
     int iy = fy;
@@ -1209,11 +1259,18 @@ static uint8_t stage6_build_overlay(void)
                           x0, y0, w, h, smx, smy);
     }
 
-    /* 极值诊断日志：每 150 次刷新打一条，方便核对读数是否跟随场景变化。
-     * 校准不准时就看这一行——raw 是探测器原始计数，温度是由它查表算出来的。 */
+    /* 极值诊断日志：方便核对读数是否跟随场景变化，也是标定时读数的唯一出口。
+     * raw 是探测器原始计数，温度是由它查表算出来的——两者一起打，方便判断
+     * 是「量域不对」还是「换算不对」。
+     * 周期由 TEMP_CAL_LOG_FAST 控制：标定时约 3 秒一条，平时约 30 秒一条。 */
     {
         static uint32_t ovl_logged;
-        if (ovl_logged < 10u || (ovl_logged % 150u) == 0u) {
+#if TEMP_CAL_LOG_FAST
+        const uint32_t period = 15u;      /* 每次刷新 200ms，15 次 ≈ 3 秒 */
+#else
+        const uint32_t period = 150u;     /* ≈ 30 秒 */
+#endif
+        if (ovl_logged < 10u || (ovl_logged % period) == 0u) {
             char bmax[10], bmin[10];
             ovl_logged++;
             stage6_fmt_temp(bmax, stage6_temp_tenths(s_pt_max.mc));
@@ -2036,9 +2093,13 @@ static void stage6_probe_device(stage6_ctx_t *ctx, uint8_t dev_addr)
     ESP_LOGI(TAG, "摄像头参数: W=%" PRIu32 " H=%" PRIu32 " fps=%" PRIu32,
              width, height, fps);
 
-    /* 初始化屏幕，先清成黑色，后面只在图像区刷新。
-     * 显示方向已在上电时从 NVS 恢复，这里按恢复后的方向决定文字放在哪。 */
-    ili9341_init();
+    /* 清屏，后面只在图像区刷新。
+     * 屏可能已经在 stage6_run() 里初始化过（为了显示「无设备」提示），
+     * 这里只补初始化，不重复 init —— 重复 init 会让屏闪一下。 */
+    if (!s_lcd_ready) {
+        ili9341_init();
+        s_lcd_ready = true;
+    }
     ili9341_fill_screen(0x0000);
     s_mode_dirty = false;
     s_last_portrait = stage6_is_portrait_mode(s_disp_mode);
@@ -2156,6 +2217,14 @@ static void stage6_client_task(void *arg)
             }
             s_ctx.dev_hdl = NULL;
             s_ctx.stream_stop = true;
+
+            /* 显示「无设备」提示。
+             * 必须先等刷图任务退出再动 SPI —— SPI 平时由 img_stream 任务独占，
+             * 两个任务同时发数据会让屏花掉。13fps 下一帧约 77ms，等 120ms 足够
+             * 让它跑完手上这一帧并退出循环。 */
+            vTaskDelay(pdMS_TO_TICKS(120));
+            stage6_screen_no_device();
+            ESP_LOGI(TAG, "已显示「无设备 / 请插入设备」提示");
         }
 
         if (bits & EV_NEW_DEV) {
@@ -2225,6 +2294,18 @@ void stage6_run(void)
     stage6_load_disp_mode();
     stage6_load_temp_offset();
     stage6_cal_init();          /* 两点标定参数（编译期常量），必须在任何温度换算之前 */
+
+    /* 点屏并显示「无设备」提示。
+     *
+     * 为什么放在这里而不是等 USB 枚举成功：摄像头没插时屏幕不能空着——
+     * 用户看到白屏或花屏会以为是板子坏了，实际只是没接设备。
+     * 屏幕初始化不依赖 USB，可以安全地在建任务之前做。
+     *
+     * 摄像头一接上，probe 流程会清屏并开始刷图，提示被图像整块覆盖。 */
+    ili9341_init();
+    s_lcd_ready = true;
+    stage6_screen_no_device();
+    ESP_LOGI(TAG, "已点屏，显示「无设备 / 请插入设备」，等待摄像头接入");
 
     /* 按键先初始化：不依赖 USB，摄像头没插也能响应 */
     stage6_keys_init();
