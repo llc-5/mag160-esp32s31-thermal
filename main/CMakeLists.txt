@@ -2,9 +2,8 @@ idf_component_register(
     SRCS
         "main.c"
         "../stages/stage6/stage6.c"
-        "../stages/stage1/ili9341.c"
+        "../stages/stage6/ili9341.c"
     INCLUDE_DIRS
         "."
         "../stages/stage6"
-        "../stages/stage1"
 )
