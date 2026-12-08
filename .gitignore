@@ -41,6 +41,8 @@ sdkconfig
 !managed_components/
 managed_components/*
 !managed_components/espressif__usb/
+# 组件管理器每次构建都会重写校验清单，不纳入版本管理
+managed_components/espressif__usb/CHECKSUMS.json
 # If ESP-IDF tools are installed/referenced locally to the project
 .espressif/
 

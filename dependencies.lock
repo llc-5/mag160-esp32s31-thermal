@@ -19,7 +19,7 @@ dependencies:
   idf:
     source:
       type: idf
-    version: 6.2.0
+    version: 6.1.1
 direct_dependencies:
 - espressif/usb
 manifest_hash: 409f5d70496d2d6da9c06c7f27c4ed6896ec14cc31b480699254dd497f39670b
